@@ -16,6 +16,7 @@ const PRECACHE = [
   "./app.js",
   "./editor.js",
   "./i18n.js",
+  "./util.js",
   "./version.js",
   "./pkg/framegeist_wasm.js",
   "./pkg/framegeist_wasm_bg.wasm",

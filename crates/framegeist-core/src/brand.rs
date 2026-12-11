@@ -135,9 +135,6 @@ pub fn lens_series(lens: Option<&str>) -> Option<String> {
     if has("xf") || has("xc") {
         return Some("fujifilm-xf".into());
     }
-    if has("rf") && (has("l is") || has("l usm") || has(" l ")) {
-        return Some("canon-rf-l".into());
-    }
     if has("l is") || has("l usm") || has(" l ") {
         return Some("canon-l".into());
     }
@@ -203,50 +200,37 @@ mod tests {
 
     #[test]
     fn lens_series_resolves() {
-        assert_eq!(
-            lens_series(Some("FE 35mm F1.4 GM")).as_deref(),
-            Some("sony-gm")
-        );
-        assert_eq!(
-            lens_series(Some("RF24-70mm F2.8 L IS USM")).as_deref(),
-            Some("canon-rf-l")
-        );
-        assert_eq!(
-            lens_series(Some("EF 70-200mm f/2.8L IS II USM")).as_deref(),
-            Some("canon-l")
-        );
-        assert_eq!(
-            lens_series(Some("NIKKOR Z 24-70mm f/2.8 S")).as_deref(),
-            Some("nikon-s")
-        );
-        assert_eq!(
-            lens_series(Some("FE 70-200mm F4 G OSS")).as_deref(),
-            Some("sony-g")
-        );
-        assert_eq!(
-            lens_series(Some("Batis 40mm F2 CF")).as_deref(),
-            Some("zeiss-batis")
-        );
-        assert_eq!(
-            lens_series(Some("APO-Summicron-M 35mm")).as_deref(),
-            Some("leica-apo")
-        );
-        assert_eq!(
-            lens_series(Some("SP 35mm F1.4 Di USD")).as_deref(),
-            Some("tamron-sp")
-        );
-        assert_eq!(
-            lens_series(Some("35mm F1.4 DG DN")).as_deref(),
-            Some("sigma-dgdn")
-        );
-        assert_eq!(
-            lens_series(Some("XF23mmF1.4 R LM WR")).as_deref(),
-            Some("fujifilm-xf")
-        );
-        assert_eq!(
-            lens_series(Some("XCD 45mm F3.5")).as_deref(),
-            Some("hasselblad-xcd")
-        );
-        assert_eq!(lens_series(Some("Plain 50mm")).as_deref(), None);
+        for (lens, slug) in [
+            ("FE 35mm F1.4 GM", "sony-gm"),
+            ("FE 70-200mm F2.8 GM OSS II", "sony-gm"),
+            ("FE 70-200mm F4 G OSS", "sony-g"),
+            ("FE 24-105mm F4 G OSS", "sony-g"),
+            // v1.1.0 removed the `canon-rf-l` badge (ruling 6: keep only L),
+            // so RF L lenses must fall through to the plain L series instead
+            // of emitting a slug that no longer ships an asset.
+            ("RF24-70mm F2.8 L IS USM", "canon-l"),
+            ("EF 70-200mm f/2.8L IS II USM", "canon-l"),
+            ("RF 50mm F1.2 L USM", "canon-l"),
+            ("NIKKOR Z 24-70mm f/2.8 S", "nikon-s"),
+            ("NIKKOR Z MC 105mm f/2.8 VR S", "nikon-s"),
+            ("SIGMA 35mm F1.4 DG HSM | Art", "sigma-art"),
+            ("35mm F1.4 DG DN", "sigma-dgdn"),
+            ("XF23mmF1.4 R LM WR", "fujifilm-xf"),
+            ("XCD 45mm F3.5", "hasselblad-xcd"),
+            ("APO-Summicron-SL 35mm F2 ASPH", "leica-apo"),
+            ("Batis 40mm F2 CF", "zeiss-batis"),
+            ("SP 35mm F1.4 Di USD", "tamron-sp"),
+            ("Tamron SP 24-70mm F2.8 Di VC USD G2", "tamron-sp"),
+        ] {
+            assert_eq!(lens_series(Some(lens)).as_deref(), Some(slug), "{lens}");
+        }
+        // Lenses that have a brand/lens badge but no series badge.
+        for lens in [
+            "Plain 50mm",
+            "Summilux-SL 50mm F1.4",
+            "Voigtländer Nokton 50mm F1.2",
+        ] {
+            assert_eq!(lens_series(Some(lens)).as_deref(), None, "{lens}");
+        }
     }
 }

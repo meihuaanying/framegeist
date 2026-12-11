@@ -4,9 +4,9 @@ use ab_glyph::{Font, PxScale, ScaleFont};
 use image::{GenericImage, ImageBuffer, Rgba, RgbaImage};
 use imageproc::geometric_transformations::{rotate_about_center, Interpolation};
 
-use crate::exif::{
-    cleaned_exif_tiff_whitelist, passthrough_exif_tiff, probe_exif, ExifInfo, MetadataReport,
-};
+use img_parts::{DynImage, ImageEXIF as DynExif, ImageICC as DynIcc};
+
+use crate::exif::{cleaned_exif_tiff_whitelist, probe_exif, ExifInfo, MetadataReport};
 use crate::sandbox::eval_expr_locale;
 use crate::template::{
     Anchor, BgKind, CanvasMode, ChipShape, ImageLayer, Layer, PaletteLayer, ShapeKind, ShapeLayer,
@@ -41,6 +41,11 @@ pub struct RenderOptions {
     /// "@builtin/brand/sony". Takes precedence over assets_dir.
     pub assets: Option<std::collections::HashMap<String, Vec<u8>>>,
     pub fonts: Option<crate::text::FontBook>,
+    /// FG-②: optional shared text shaper. Batch callers build one `Shaper`
+    /// for the whole run and pass it here, so N photos cold-start fonts
+    /// exactly once; `None` (default) keeps the per-render private shaper —
+    /// the single-render path is byte-identical to the previous behaviour.
+    pub shaper: Option<std::sync::Arc<std::sync::Mutex<crate::text_shape::Shaper>>>,
     pub model_map: Option<crate::model_map::ModelMap>,
     pub write_exif: bool,
     pub keep_gps: bool,
@@ -61,6 +66,7 @@ impl Default for RenderOptions {
             assets_dir: None,
             assets: None,
             fonts: None,
+            shaper: None,
             model_map: None,
             write_exif: true,
             keep_gps: false,
@@ -117,21 +123,47 @@ pub(crate) fn center_crop(src: &RgbaImage, w: u32, h: u32) -> RgbaImage {
 }
 
 /// Separable box blur (3 passes), deterministic approximation of a Gaussian.
+///
+/// P2 encode-mem (FG-④): the pre-pass `src.clone()` and the two per-pass
+/// clones of the old `box_blur_pass` are gone; this clones once and hands
+/// the owned buffer to [`box_blur_rgba_owned`].
 pub(crate) fn box_blur_rgba(src: &RgbaImage, radius: u32) -> RgbaImage {
     if radius == 0 {
         return src.clone();
     }
-    let mut current = src.clone();
-    for _ in 0..3 {
-        current = box_blur_pass(&current, radius);
-    }
-    current
+    box_blur_rgba_owned(src.clone(), radius)
 }
 
-fn box_blur_pass(src: &RgbaImage, radius: u32) -> RgbaImage {
+/// Owned box blur: consumes `src` and ping-pongs between it and one
+/// pre-allocated output buffer (plus a reused horizontal scratch), so at
+/// most three frame-sized buffers are alive at any point (input, scratch,
+/// output) instead of the old four-plus-per-pass clones. Callers that no
+/// longer need the input buffer (shadow layers) use this to avoid a clone.
+/// Every pass is the same replicate-padded sliding-window average as before,
+/// so the result is byte-identical (asserted by the encode-mem tests).
+pub(crate) fn box_blur_rgba_owned(mut src: RgbaImage, radius: u32) -> RgbaImage {
+    if radius == 0 {
+        return src;
+    }
+    let (w, h) = src.dimensions();
+    if w == 0 || h == 0 {
+        return src;
+    }
+    let mut scratch = RgbaImage::new(w, h);
+    let mut dst = RgbaImage::new(w, h);
+    box_blur_pass_into(&src, &mut dst, &mut scratch, radius);
+    // Pass 2 writes back into the original input buffer (fully overwritten),
+    // pass 3 writes into `dst` again; `scratch` is reused by all three passes.
+    box_blur_pass_into(&dst, &mut src, &mut scratch, radius);
+    box_blur_pass_into(&src, &mut dst, &mut scratch, radius);
+    dst
+}
+
+/// One horizontal+vertical pass `src -> scratch -> dst`; `scratch` and `dst`
+/// are fully overwritten (they replace the old `box_blur_pass` clones).
+fn box_blur_pass_into(src: &RgbaImage, dst: &mut RgbaImage, scratch: &mut RgbaImage, radius: u32) {
     let (w, h) = src.dimensions();
     let r = radius as i64;
-    let (mut tmp, mut out) = (src.clone(), src.clone());
     for y in 0..h {
         let mut acc = [0f64; 4];
         let mut count = 0f64;
@@ -148,7 +180,7 @@ fn box_blur_pass(src: &RgbaImage, radius: u32) -> RgbaImage {
             for c in 0..4 {
                 px[c] = (acc[c] / count) as u8;
             }
-            tmp.put_pixel(x, y, Rgba(px));
+            scratch.put_pixel(x, y, Rgba(px));
             let add_x = (x as i64 + r + 1).clamp(0, w as i64 - 1) as u32;
             let sub_x = (x as i64 - r).clamp(0, w as i64 - 1) as u32;
             let pa = src.get_pixel(add_x, y).0;
@@ -163,7 +195,7 @@ fn box_blur_pass(src: &RgbaImage, radius: u32) -> RgbaImage {
         let mut count = 0f64;
         for dy in -r..=r {
             let sy = (dy).clamp(0, h as i64 - 1) as u32;
-            let p = tmp.get_pixel(x, sy).0;
+            let p = scratch.get_pixel(x, sy).0;
             for c in 0..4 {
                 acc[c] += p[c] as f64;
             }
@@ -174,17 +206,16 @@ fn box_blur_pass(src: &RgbaImage, radius: u32) -> RgbaImage {
             for c in 0..4 {
                 px[c] = (acc[c] / count) as u8;
             }
-            out.put_pixel(x, y, Rgba(px));
+            dst.put_pixel(x, y, Rgba(px));
             let add_y = (y as i64 + r + 1).clamp(0, h as i64 - 1) as u32;
             let sub_y = (y as i64 - r).clamp(0, h as i64 - 1) as u32;
-            let pa = tmp.get_pixel(x, add_y).0;
-            let ps = tmp.get_pixel(x, sub_y).0;
+            let pa = scratch.get_pixel(x, add_y).0;
+            let ps = scratch.get_pixel(x, sub_y).0;
             for c in 0..4 {
                 acc[c] += pa[c] as f64 - ps[c] as f64;
             }
         }
     }
-    out
 }
 
 #[derive(Clone, Copy)]
@@ -527,7 +558,10 @@ fn draw_card_inner_shadow(
         *p = Rgba([0, 0, 0, a]);
     }
     let layer = if blur_px > 0 {
-        box_blur_rgba(&layer, blur_px)
+        // Owned: the layer buffer is consumed as the second ping-pong target,
+        // one full-frame clone fewer than `box_blur_rgba(&layer, ..)`; the
+        // blurred bytes are identical.
+        box_blur_rgba_owned(layer, blur_px)
     } else {
         layer
     };
@@ -548,8 +582,8 @@ fn draw_card_inner_shadow(
             continue;
         }
         let dst = canvas.get_pixel_mut(x0 + lx, y0 + ly);
-        for c in 0..3 {
-            dst.0[c] = (dst.0[c] as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
+        for px in dst.0.iter_mut().take(3) {
+            *px = (*px as f32 * (1.0 - a)).round().clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -617,6 +651,17 @@ fn place_photo(canvas: &mut RgbaImage, photo: &RgbaImage, geo: &CanvasGeometry, 
 }
 
 /// Composite a blurred black rounded-rect shadow behind the photo slot.
+///
+/// P2 encode-mem (FG-④): the shadow layer is sized to the shape's raster
+/// rect grown by the 3-pass blur spread (`3×blur_px + 1`) instead of the
+/// full canvas. Beyond that margin the full-canvas blur is exactly zero,
+/// and each blur pass samples the transparent outside the same way a full
+/// canvas would (the replicate padding clamps to layer-edge pixels that are
+/// zero exactly where the full canvas would sample zero), so the composited
+/// pixels are byte-identical to the old full-canvas blur. The shadow phase
+/// drops from four full-canvas buffers to three layer-sized ones. (Same
+/// trick as the inner-shadow path above; see the encode-mem tests, which
+/// pin the byte equality against the old full-canvas replica.)
 fn draw_photo_shadow(
     canvas: &mut RgbaImage,
     geo: &CanvasGeometry,
@@ -628,13 +673,28 @@ fn draw_photo_shadow(
     let dy = shadow.offset_y as f32 * photo_h;
     let x = geo.pad_left as f32 + dx;
     let y = geo.pad_top as f32 + dy;
+    let w = geo.photo_w as f32;
     let color = [0u8, 0, 0, (shadow.opacity.clamp(0.0, 1.0) * 255.0) as u8];
-    let mut layer = RgbaImage::new(canvas.width(), canvas.height());
-    render_shape(
+    let blur_px = (shadow.blur as f32 * photo_h).round() as u32;
+    // Shadow support: the shape's raster rect (render_shape's own ±2px
+    // margin) grown by the 3-pass blur spread + 1, clamped to the canvas.
+    let spread = blur_px.saturating_mul(3) + 1;
+    let (cw, ch) = canvas.dimensions();
+    let bx = ((x - 2.0).floor() as i64 - spread as i64).clamp(0, cw as i64) as u32;
+    let by = ((y - 2.0).floor() as i64 - spread as i64).clamp(0, ch as i64) as u32;
+    let bx1 = ((x + w + 2.0).ceil() as i64 + spread as i64).clamp(0, cw as i64) as u32;
+    let by1 = ((y + photo_h + 2.0).ceil() as i64 + spread as i64).clamp(0, ch as i64) as u32;
+    if bx1 <= bx || by1 <= by {
+        return;
+    }
+    let mut layer = RgbaImage::new(bx1 - bx, by1 - by);
+    render_shape_offset(
         &mut layer,
+        bx,
+        by,
         x,
         y,
-        geo.photo_w as f32,
+        w,
         photo_h,
         ShapeForm::Rect { radius_px },
         color,
@@ -642,13 +702,12 @@ fn draw_photo_shadow(
         0.0,
         0.0,
     );
-    let blur_px = (shadow.blur as f32 * photo_h).round() as u32;
     let layer = if blur_px > 0 {
-        box_blur_rgba(&layer, blur_px)
+        box_blur_rgba_owned(layer, blur_px)
     } else {
         layer
     };
-    composite_over(canvas, &layer, 0, 0, 1.0);
+    composite_over(canvas, &layer, bx as i32, by as i32, 1.0);
 }
 
 /// v0.5.0: largest fully-transparent axis-aligned rectangle (histogram
@@ -1230,6 +1289,43 @@ fn render_shape(
     stroke_px: f32,
     rotation_deg: f32,
 ) {
+    render_shape_offset(
+        canvas,
+        0,
+        0,
+        x,
+        y,
+        w,
+        h,
+        form,
+        color,
+        opacity,
+        stroke_px,
+        rotation_deg,
+    );
+}
+
+/// Same rasterization as [`render_shape`], but into the sub-rect of `canvas`
+/// whose global origin is `(origin_x, origin_y)`: canvas pixel `(0, 0)` is
+/// global pixel `(origin_x, origin_y)`. The shape geometry stays in global
+/// coordinates and every coverage/blend expression is evaluated exactly as
+/// on a full canvas, so pixels inside the sub-rect are bit-identical to the
+/// full-canvas render (used by the local shadow-blur layer).
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn render_shape_offset(
+    canvas: &mut RgbaImage,
+    origin_x: u32,
+    origin_y: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    form: ShapeForm,
+    color: [u8; 4],
+    opacity: f32,
+    stroke_px: f32,
+    rotation_deg: f32,
+) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
@@ -1273,10 +1369,13 @@ fn render_shape(
         }
     };
     let margin = 2.0;
-    let x0 = (x - margin).floor().max(0.0) as u32;
-    let y0 = (y - margin).floor().max(0.0) as u32;
-    let x1 = ((x + w + margin).ceil().max(0.0) as u32).min(canvas.width());
-    let y1 = ((y + h + margin).ceil().max(0.0) as u32).min(canvas.height());
+    // Global pixel rect covered by the (sub-)canvas.
+    let gx1 = origin_x + canvas.width();
+    let gy1 = origin_y + canvas.height();
+    let x0 = ((x - margin).floor().max(origin_x as f32).max(0.0) as u32).min(gx1);
+    let y0 = ((y - margin).floor().max(origin_y as f32).max(0.0) as u32).min(gy1);
+    let x1 = ((x + w + margin).ceil().max(0.0) as u32).min(gx1);
+    let y1 = ((y + h + margin).ceil().max(0.0) as u32).min(gy1);
     let samples = 3u32;
     for py in y0..y1 {
         for px in x0..x1 {
@@ -1299,7 +1398,7 @@ fn render_shape(
                 continue;
             }
             let src_a = hit as f32 / (samples * samples) as f32 * color_a;
-            let p = canvas.get_pixel_mut(px, py);
+            let p = canvas.get_pixel_mut(px - origin_x, py - origin_y);
             let dst_a = p.0[3] as f32 / 255.0;
             let out_a = src_a + dst_a * (1.0 - src_a);
             if out_a <= 0.0 {
@@ -2929,18 +3028,36 @@ pub(crate) fn decode_oriented(
     flip_h: bool,
     flip_v: bool,
 ) -> Result<RgbaImage> {
+    let orientation = probe_exif(photo)?.orientation;
+    decode_oriented_with_orientation(photo, max_edge, flip_h, flip_v, orientation, None)
+}
+
+/// FG-③ (C1 ledger): cheapest slice of the duplicate-parse debt. Callers that
+/// already probed the photo (`render_rgba`) reuse the parsed orientation here
+/// instead of re-reading the same container bytes a second time per render.
+/// `icc` arrives pre-extracted on the export chain (`parse_photo`, one img-parts
+/// pass lifts EXIF + ICC together); `None` falls back to the standalone
+/// container scan (`photo_meta::raw_icc`) for callers without a parse.
+fn decode_oriented_with_orientation(
+    photo: &[u8],
+    max_edge: Option<u32>,
+    flip_h: bool,
+    flip_v: bool,
+    orientation: Option<u16>,
+    icc: Option<&[u8]>,
+) -> Result<RgbaImage> {
     let mut img = image::load_from_memory(photo)?;
-    let ori_raw = probe_exif(photo)?.orientation.unwrap_or(1);
-    let ori = match ori_raw {
-        2 => image::metadata::Orientation::FlipHorizontal,
-        3 => image::metadata::Orientation::Rotate180,
-        4 => image::metadata::Orientation::FlipVertical,
-        5 => image::metadata::Orientation::Rotate90,
-        6 => image::metadata::Orientation::Rotate90,
-        7 => image::metadata::Orientation::Rotate270,
-        8 => image::metadata::Orientation::Rotate270,
-        _ => image::metadata::Orientation::NoTransforms,
-    };
+    let ori_raw = orientation.unwrap_or(1);
+    // FG-EXIF (C1 ledger): apply the full EXIF orientation table, 5/7
+    // included. The old hand-rolled match mapped 5/7 to a plain
+    // Rotate90/Rotate270 and silently lost the mirror half of the
+    // transpose/transverse combos (reference: FrameLoom
+    // exif/orientation.rs, and image's own `Orientation::from_exif`):
+    // 1=none, 2=flip H, 3=180, 4=flip V, 5=transpose (rot90 CW + flip H),
+    // 6=rot90 CW, 7=transverse (rot270 CW + flip H), 8=rot270 CW.
+    // 0 and 9..=65535 degrade to no transform, same as the old `_` arm.
+    let ori = image::metadata::Orientation::from_exif(ori_raw.min(255) as u8)
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
     img.apply_orientation(ori);
     if flip_h {
         img = img.fliph();
@@ -2961,15 +3078,34 @@ pub(crate) fn decode_oriented(
     };
     // v0.6.0: bring tagged sources (Display P3/Adobe RGB/…) into sRGB so the
     // rendered pixels and the untagged sRGB export describe the same color.
-    if let Some(icc) = crate::photo_meta::raw_icc(photo) {
-        if let Ok(converted) = crate::color::convert_to_srgb_rgba(&out, &icc) {
-            out = converted;
+    // FG-③: on the export chain the profile is already lifted by `parse_photo`;
+    // only the no-parse callers (boxes/collage/free_collage via `decode_oriented`)
+    // still scan the container here.
+    match icc {
+        Some(icc) => {
+            if let Ok(converted) = crate::color::convert_to_srgb_rgba(&out, icc) {
+                out = converted;
+            }
+        }
+        None => {
+            if let Some(icc) = crate::photo_meta::raw_icc(photo) {
+                if let Ok(converted) = crate::color::convert_to_srgb_rgba(&out, &icc) {
+                    out = converted;
+                }
+            }
         }
     }
     Ok(out)
 }
 
 /// Flatten RGBA over white, dropping alpha (JPEG has no alpha channel).
+///
+/// P2 encode-mem (FG-④): the JPEG path now fuses this step into
+/// `encode::encode_jpeg_quality100_flat_over_white`, which builds the RGB
+/// buffer in one pass without this intermediate full-frame RGBA copy. Kept
+/// (unused in product code) as the reference implementation for the
+/// byte-equality assertions in the encode-mem tests.
+#[allow(dead_code)]
 fn flatten_over_white(img: &RgbaImage) -> RgbaImage {
     let mut out = img.clone();
     for px in out.pixels_mut() {
@@ -2996,14 +3132,135 @@ fn flip_flags(opts: &RenderOptions) -> (bool, bool) {
     )
 }
 
+/// FG-③ (C1 ledger): everything the export chain needs from one photo,
+/// parsed exactly once by [`parse_photo`] and carried through the render and
+/// EXIF write-back stages, so no stage re-reads the same container bytes.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ParsedPhoto {
+    /// Field-level info for text layers (camera, lens, orientation, GPS…).
+    pub info: ExifInfo,
+    /// Raw EXIF TIFF block lifted out of the source container (JPEG APP1 /
+    /// PNG eXIf / WebP EXIF chunk; img-parts returns the bare TIFF, the
+    /// `Exif\0\0` wrapper is already stripped for JPEG). Typically a few KiB.
+    /// Reused byte-for-byte for the passthrough write-back.
+    pub raw_exif: Option<Vec<u8>>,
+    /// Raw ICC profile from the source container (JPEG APP2 / PNG iCCP /
+    /// WebP RIFF chunk), reused by the sRGB conversion after decode.
+    pub icc: Option<Vec<u8>>,
+}
+
+/// FG-③ test seam: every EXIF field parse on the export chain funnels through
+/// [`probe_counted`], so the dedup tests can assert parse counts without
+/// hooks inside `exif.rs`.
+#[cfg(test)]
+pub(crate) mod parse_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static EXIF_PARSES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn wrap<T>(f: impl FnOnce() -> T) -> T {
+        EXIF_PARSES.with(|c| c.set(c.get() + 1));
+        f()
+    }
+
+    pub(crate) fn reset() {
+        EXIF_PARSES.with(|c| c.set(0));
+    }
+
+    pub(crate) fn count() -> usize {
+        EXIF_PARSES.with(|c| c.get())
+    }
+}
+
+#[cfg(test)]
+fn probe_counted(photo: &[u8]) -> ExifInfo {
+    parse_probe::wrap(|| probe_exif(photo).unwrap_or_default())
+}
+
+#[cfg(not(test))]
+fn probe_counted(photo: &[u8]) -> ExifInfo {
+    probe_exif(photo).unwrap_or_default()
+}
+
+/// FG-③: the single container pass per photo. One img-parts scan lifts BOTH
+/// the EXIF chunk and the ICC profile out of the container (previously
+/// `raw_exif_block` + `raw_icc` each made their own full-file `Bytes` copy),
+/// and the kamadak field parse runs on the extracted few-KiB TIFF block
+/// instead of the ~80-100 MB source bytes. Containers img-parts cannot read
+/// (TIFF/AVIF sources, no EXIF) keep the old whole-container `probe_exif`
+/// path, byte-for-byte the previous behavior.
+pub(crate) fn parse_photo(photo: &[u8]) -> ParsedPhoto {
+    let lifted = DynImage::from_bytes(img_parts::Bytes::copy_from_slice(photo))
+        .ok()
+        .flatten();
+    let raw_exif = lifted.as_ref().and_then(|c| c.exif()).map(|b| b.to_vec());
+    let icc = lifted
+        .as_ref()
+        .and_then(|c| c.icc_profile())
+        .map(|b| b.to_vec());
+    let info = match raw_exif.as_deref() {
+        // kamadak reads the bare TIFF block directly (Reader::read_from_container
+        // detects the TIFF magic first), so the field parse never touches the
+        // full file again.
+        Some(raw) => probe_counted(raw),
+        None => probe_counted(photo),
+    };
+    ParsedPhoto {
+        info,
+        raw_exif,
+        icc,
+    }
+}
+
+/// FG-③: extraction-only variant for callers that only feed the EXIF
+/// write-back (`encode_output` on-demand path); no field-level probe, so
+/// those callers keep their previous parse count.
+fn parse_photo_writeback(photo: &[u8]) -> ParsedPhoto {
+    let lifted = DynImage::from_bytes(img_parts::Bytes::copy_from_slice(photo))
+        .ok()
+        .flatten();
+    ParsedPhoto {
+        info: ExifInfo::default(),
+        raw_exif: lifted.as_ref().and_then(|c| c.exif()).map(|b| b.to_vec()),
+        icc: lifted
+            .as_ref()
+            .and_then(|c| c.icc_profile())
+            .map(|b| b.to_vec()),
+    }
+}
+
 /// Render a photo against a template into an RGBA canvas. Preview and export
 /// share this exact code path; only `RenderOptions.max_edge`/`sampling`
 /// differ (PRD A5).
 pub fn render_rgba(photo: &[u8], template: &Template, opts: &RenderOptions) -> Result<RgbaImage> {
+    // FG-③: probe once and share the parse with the decode step below (the
+    // old flow parsed the same photo bytes twice per render).
+    let parsed = parse_photo(photo);
+    render_rgba_with_parsed(photo, &parsed, template, opts)
+}
+
+/// FG-③: render stage fed by an already-parsed photo; consumes
+/// `parsed.info` (text layers) and `parsed.icc` (sRGB conversion) without
+/// re-reading the container.
+fn render_rgba_with_parsed(
+    photo: &[u8],
+    parsed: &ParsedPhoto,
+    template: &Template,
+    opts: &RenderOptions,
+) -> Result<RgbaImage> {
     let (fh, fv) = flip_flags(opts);
-    let rgba = decode_oriented(photo, opts.max_edge, fh, fv)?;
+    let rgba = decode_oriented_with_orientation(
+        photo,
+        opts.max_edge,
+        fh,
+        fv,
+        parsed.info.orientation,
+        parsed.icc.as_deref(),
+    )?;
     let rgba = apply_crop(rgba, opts.overrides.as_ref().and_then(|o| o.crop));
-    let mut info = probe_exif(photo)?;
+    let mut info = parsed.info.clone();
     apply_model_map(&mut info, &opts.model_map);
     if let Some(map) = opts.overrides.as_ref().and_then(|o| o.exif.as_ref()) {
         info.apply_overrides(map);
@@ -3088,11 +3345,23 @@ pub fn render_rgba_with_image(
         &gps_hidden
     };
     let palette_colors = extract_palette(rgba, 8);
-    let mut shaper = if opts.legacy_text_renderer {
+    // FG-②: reuse a caller-provided shared shaper (batch path) so the whole
+    // batch cold-starts fonts exactly once; the single-render path keeps
+    // building its own here, byte-identical to the previous behaviour.
+    let mut owned_shaper = if opts.legacy_text_renderer || opts.shaper.is_some() {
         None
     } else {
         Some(crate::text_shape::Shaper::new(&fonts))
     };
+    let mut shared_guard = if opts.legacy_text_renderer {
+        None
+    } else {
+        opts.shaper
+            .as_ref()
+            .map(|s| s.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+    };
+    let mut shaper: Option<&mut crate::text_shape::Shaper> =
+        shared_guard.as_deref_mut().or(owned_shaper.as_mut());
     let text_count = count_text_layers(&template.layers);
     let mut text_layouts: std::collections::HashMap<String, TextLayout> =
         std::collections::HashMap::new();
@@ -3107,7 +3376,7 @@ pub fn render_rgba_with_image(
         .collect();
     // v1.0.0: solve the optional info block once; renderer and `boxes` share
     // text_fit::fit so the painted pixels and reported geometry cannot drift.
-    let info_block = match (template.info_block.as_ref(), shaper.as_mut()) {
+    let info_block = match (template.info_block.as_ref(), shaper.as_deref_mut()) {
         (Some(ib), Some(sh)) => {
             let locale = overrides
                 .and_then(|o| o.date_locale.as_deref())
@@ -3124,7 +3393,7 @@ pub fn render_rgba_with_image(
     let mut deferred_badges: Vec<&Layer> = Vec::new();
     for (_z, idx) in order {
         if idx == template.layers.len() {
-            if let (Some((ib, fit)), Some(sh)) = (info_block.as_ref(), shaper.as_mut()) {
+            if let (Some((ib, fit)), Some(sh)) = (info_block.as_ref(), shaper.as_deref_mut()) {
                 draw_info_block(&mut canvas, ib, fit, sh, overrides, opts);
             }
             continue;
@@ -3139,7 +3408,7 @@ pub fn render_rgba_with_image(
             layer,
             info,
             &fonts,
-            shaper.as_mut(),
+            shaper.as_deref_mut(),
             &geo,
             overrides,
             opts,
@@ -3156,7 +3425,7 @@ pub fn render_rgba_with_image(
             layer,
             info,
             &fonts,
-            shaper.as_mut(),
+            shaper.as_deref_mut(),
             &geo,
             overrides,
             opts,
@@ -3390,17 +3659,23 @@ pub fn render_from_rgba(
     if fv {
         img = image::imageops::flip_vertical(&img);
     }
-    let mut info = match photo_bytes {
-        Some(b) => probe_exif(b)?,
-        None => ExifInfo::default(),
+    // FG-③: one parse serves both the text layers and the EXIF write-back.
+    let owned;
+    let parsed: Option<&ParsedPhoto> = match photo_bytes {
+        Some(b) => {
+            owned = parse_photo(b);
+            Some(&owned)
+        }
+        None => None,
     };
+    let mut info = parsed.map(|p| p.info.clone()).unwrap_or_default();
     apply_model_map(&mut info, &opts.model_map);
     if let Some(map) = opts.overrides.as_ref().and_then(|o| o.exif.as_ref()) {
         info.apply_overrides(map);
     }
     let img = apply_crop(img, opts.overrides.as_ref().and_then(|o| o.crop));
     let canvas = render_rgba_with_image(&img, template, &info, opts)?;
-    encode_output(&canvas, photo_bytes, opts)
+    encode_output_parsed(&canvas, photo_bytes, parsed, opts)
 }
 
 /// Full render pipeline: decode -> render -> encode -> metadata write-back.
@@ -3414,14 +3689,33 @@ pub fn render_with_report(
     template: &Template,
     opts: &RenderOptions,
 ) -> Result<(Vec<u8>, Option<crate::exif::MetadataReport>)> {
-    let canvas = render_rgba(photo, template, opts)?;
-    encode_output(&canvas, Some(photo), opts)
+    // FG-③: the ONE container parse for the whole export — the render stage
+    // and the EXIF write-back both consume `parsed`; CLI report printers
+    // reuse the returned report instead of re-parsing the source file.
+    let parsed = parse_photo(photo);
+    let canvas = render_rgba_with_parsed(photo, &parsed, template, opts)?;
+    encode_output_parsed(&canvas, Some(photo), Some(&parsed), opts)
 }
 
 /// Encode an RGBA canvas with the configured format + metadata write-back.
+/// Legacy 3-arg entry kept for the collage/free-collage callers; they get the
+/// FG-③ extraction-only parse inside [`encode_output_parsed`].
 pub(crate) fn encode_output(
     canvas: &RgbaImage,
     photo: Option<&[u8]>,
+    opts: &RenderOptions,
+) -> Result<(Vec<u8>, Option<crate::exif::MetadataReport>)> {
+    encode_output_parsed(canvas, photo, None, opts)
+}
+
+/// Encode an RGBA canvas with the configured format + metadata write-back.
+/// `parsed` carries the single-parse results from the export chain
+/// ([`parse_photo`]); standalone callers pass `None` and get an
+/// extraction-only parse here ([`parse_photo_writeback`]).
+pub(crate) fn encode_output_parsed(
+    canvas: &RgbaImage,
+    photo: Option<&[u8]>,
+    parsed: Option<&ParsedPhoto>,
     opts: &RenderOptions,
 ) -> Result<(Vec<u8>, Option<crate::exif::MetadataReport>)> {
     let (cw, ch) = canvas.dimensions();
@@ -3433,12 +3727,36 @@ pub(crate) fn encode_output(
             .as_ref()
             .and_then(|o| o.metadata)
             .unwrap_or(true);
+    // FG-③: parse on demand only when the write-back will actually run —
+    // and it never needs the field-level probe, just the lifted chunks.
+    let owned;
+    let parsed: Option<&ParsedPhoto> = match parsed {
+        Some(p) => Some(p),
+        None if write_exif => match photo {
+            Some(bytes) => {
+                owned = parse_photo_writeback(bytes);
+                Some(&owned)
+            }
+            None => None,
+        },
+        None => None,
+    };
     match opts.format {
         OutputFormat::Jpeg => {
-            let flat = flatten_over_white(canvas);
-            let mut out = encode::encode_jpeg_quality100(&flat)?;
+            // P2 encode-mem (FG-④): fused flatten+RGB encode, one 3-byte/px
+            // buffer instead of a full RGBA flatten copy plus two more
+            // full-frame clones inside the encoder; JPEG bytes identical.
+            let mut out = encode::encode_jpeg_quality100_flat_over_white(canvas)?;
             let report = if write_exif {
-                write_metadata(photo, opts, cw, ch, &mut out, encode::splice_exif_app1)?
+                write_metadata(
+                    parsed,
+                    photo,
+                    opts,
+                    cw,
+                    ch,
+                    &mut out,
+                    encode::splice_exif_app1,
+                )?
             } else {
                 None
             };
@@ -3447,7 +3765,15 @@ pub(crate) fn encode_output(
         OutputFormat::Png => {
             let mut out = encode::encode_png(canvas)?;
             let report = if write_exif {
-                write_metadata(photo, opts, cw, ch, &mut out, encode::splice_png_exif)?
+                write_metadata(
+                    parsed,
+                    photo,
+                    opts,
+                    cw,
+                    ch,
+                    &mut out,
+                    encode::splice_png_exif,
+                )?
             } else {
                 None
             };
@@ -3460,7 +3786,7 @@ pub(crate) fn encode_output(
         // `Exif` item (ravif/avif-serialize adds the 4-byte offset header).
         OutputFormat::Avif => {
             let (tiff, report) = if write_exif {
-                match metadata_tiff(photo, opts, cw, ch)? {
+                match metadata_tiff(parsed, photo, opts, cw, ch)? {
                     Some((tiff, report)) => (Some(tiff), Some(report)),
                     None => (None, None),
                 }
@@ -3472,7 +3798,7 @@ pub(crate) fn encode_output(
         }
         OutputFormat::Webp => {
             let (tiff, report) = if write_exif {
-                match metadata_tiff(photo, opts, cw, ch)? {
+                match metadata_tiff(parsed, photo, opts, cw, ch)? {
                     Some((tiff, report)) => (Some(tiff), Some(report)),
                     None => (None, None),
                 }
@@ -3489,18 +3815,27 @@ pub(crate) fn encode_output(
 /// Same policy as `write_metadata`: byte-level passthrough first, whitelist
 /// rebuild as fallback.
 fn metadata_tiff(
+    parsed: Option<&ParsedPhoto>,
     photo: Option<&[u8]>,
     opts: &RenderOptions,
     cw: u32,
     ch: u32,
 ) -> Result<Option<(Vec<u8>, crate::exif::MetadataReport)>> {
-    let Some(bytes) = photo else {
-        return Ok(None);
-    };
-    if let Ok(Some((tiff, report))) = passthrough_exif_tiff(bytes, opts.keep_gps) {
-        return Ok(Some((tiff, report)));
+    if let Some(raw) = parsed.and_then(|p| p.raw_exif.as_deref()) {
+        if let Ok(sanitized) = crate::exif_surgery::sanitize_exif_block(raw, opts.keep_gps) {
+            let report = sanitized.report;
+            return Ok(Some((sanitized.into_tiff(), report)));
+        }
+        // FG-③ rare fallback (malformed block): the whitelist rebuild parses
+        // the few-KiB TIFF block instead of re-scanning the full source file.
+        return cleaned_exif_tiff_whitelist(raw, Some((cw, ch)), opts.keep_gps);
     }
-    cleaned_exif_tiff_whitelist(bytes, Some((cw, ch)), opts.keep_gps)
+    // No block lifted (TIFF/AVIF sources, EXIF-less files, img-parts parse
+    // failures): the old whole-container whitelist rebuild, byte-for-byte.
+    match photo {
+        Some(bytes) => cleaned_exif_tiff_whitelist(bytes, Some((cw, ch)), opts.keep_gps),
+        None => Ok(None),
+    }
 }
 
 /// v0.6.0 M3 EXIF write-back. The byte-level passthrough runs first so the
@@ -3509,7 +3844,13 @@ fn metadata_tiff(
 /// The whitelist rebuild is the fallback for containers without EXIF, for
 /// malformed blocks, and when the passthrough blob would not fit (JPEG APP1
 /// 64KiB limit).
+///
+/// FG-③: the passthrough consumes the block already lifted by `parse_photo`
+/// (no container re-scan, no second ~80-100 MB `Bytes` copy); the fallback
+/// rebuilds from the few-KiB TIFF block. Only when no block exists at all
+/// does the rebuild read the full source container, exactly as before.
 fn write_metadata(
+    parsed: Option<&ParsedPhoto>,
     photo: Option<&[u8]>,
     opts: &RenderOptions,
     cw: u32,
@@ -3517,19 +3858,31 @@ fn write_metadata(
     out: &mut Vec<u8>,
     splice: fn(&mut Vec<u8>, &[u8]) -> Result<()>,
 ) -> Result<Option<MetadataReport>> {
-    let Some(bytes) = photo else {
-        return Ok(None);
-    };
-    if let Ok(Some((tiff, report))) = passthrough_exif_tiff(bytes, opts.keep_gps) {
-        if splice(out, &tiff).is_ok() {
-            return Ok(Some(report));
+    if let Some(raw) = parsed.and_then(|p| p.raw_exif.as_deref()) {
+        if let Ok(sanitized) = crate::exif_surgery::sanitize_exif_block(raw, opts.keep_gps) {
+            let report = sanitized.report;
+            if splice(out, &sanitized.into_tiff()).is_ok() {
+                return Ok(Some(report));
+            }
+        }
+        // FG-③ rare fallback (malformed block / APP1 64KiB overflow):
+        // whitelist rebuild from the lifted few-KiB TIFF block.
+        match cleaned_exif_tiff_whitelist(raw, Some((cw, ch)), opts.keep_gps)? {
+            Some((tiff, report)) => {
+                splice(out, &tiff)?;
+                return Ok(Some(report));
+            }
+            None => return Ok(None),
         }
     }
-    match cleaned_exif_tiff_whitelist(bytes, Some((cw, ch)), opts.keep_gps)? {
-        Some((tiff, report)) => {
-            splice(out, &tiff)?;
-            Ok(Some(report))
-        }
+    match photo {
+        Some(bytes) => match cleaned_exif_tiff_whitelist(bytes, Some((cw, ch)), opts.keep_gps)? {
+            Some((tiff, report)) => {
+                splice(out, &tiff)?;
+                Ok(Some(report))
+            }
+            None => Ok(None),
+        },
         None => Ok(None),
     }
 }
@@ -3604,5 +3957,883 @@ mod containment_tests {
         assert!(read_contained(&root, &outside.join("secret.png")).is_none());
         assert!(read_contained(&root, &root.join("absent.png")).is_none());
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod orientation_tests {
+    //! FG-EXIF (C1 ledger): pixel-exact, table-driven expectations for EXIF
+    //! Orientation 1-8, including the 5/7 rotate+mirror combos the old table
+    //! reduced to a plain rotation. Fixture: a lossless PNG whose six pixels
+    //! are all distinct colors, with the EXIF Orientation spliced in through
+    //! the crate's own `splice_png_exif` (same fixture mechanism as
+    //! tests/exif_roundtrip.rs; PNG keeps pixels byte-exact so assertions can
+    //! be exact, unlike a lossy JPEG).
+
+    use super::decode_oriented;
+    use std::io::Cursor;
+
+    use image::RgbaImage;
+
+    /// 3×2 source grid, every pixel a unique color (row-major):
+    /// A B C
+    /// D E F
+    const COLORS: [[u8; 3]; 6] = [
+        [255, 0, 0],   // A (0,0)
+        [0, 255, 0],   // B (1,0)
+        [0, 0, 255],   // C (2,0)
+        [255, 255, 0], // D (0,1)
+        [255, 0, 255], // E (1,1)
+        [0, 255, 255], // F (2,1)
+    ];
+
+    fn source_image() -> RgbaImage {
+        let mut img = RgbaImage::new(3, 2);
+        for (i, c) in COLORS.iter().enumerate() {
+            img.put_pixel(
+                (i % 3) as u32,
+                (i / 3) as u32,
+                image::Rgba([c[0], c[1], c[2], 255]),
+            );
+        }
+        img
+    }
+
+    fn encode_png(img: &RgbaImage) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .expect("encode png");
+        buf.into_inner()
+    }
+
+    fn orientation_tiff(raw: u16) -> Vec<u8> {
+        let field = exif::Field {
+            tag: exif::Tag::Orientation,
+            ifd_num: exif::In::PRIMARY,
+            value: exif::Value::Short(vec![raw]),
+        };
+        let mut writer = exif::experimental::Writer::new();
+        writer.push_field(&field);
+        let mut buf = Cursor::new(Vec::new());
+        writer.write(&mut buf, false).expect("write exif tiff");
+        buf.into_inner()
+    }
+
+    fn photo_with_orientation(raw: u16) -> Vec<u8> {
+        let mut png = encode_png(&source_image());
+        crate::encode::splice_png_exif(&mut png, &orientation_tiff(raw)).expect("splice exif");
+        png
+    }
+
+    fn expected_image(w: u32, h: u32, cells: &[usize]) -> RgbaImage {
+        let mut img = RgbaImage::new(w, h);
+        for (i, cell) in cells.iter().enumerate() {
+            let c = COLORS[*cell];
+            img.put_pixel(
+                (i as u32) % w,
+                (i as u32) / w,
+                image::Rgba([c[0], c[1], c[2], 255]),
+            );
+        }
+        img
+    }
+
+    /// (EXIF value, out width, out height, expected pixel indices into
+    /// `COLORS`, row-major). Hand-derived from the EXIF spec and cross-checked
+    /// against FrameLoom exif/orientation.rs (the reference implementation)
+    /// and image 0.25's `Orientation::from_exif`.
+    const TABLE: [(u16, u32, u32, &[usize]); 8] = [
+        (1, 3, 2, &[0, 1, 2, 3, 4, 5]), // A B C / D E F  (identity)
+        (2, 3, 2, &[2, 1, 0, 5, 4, 3]), // C B A / F E D  (mirror horizontal)
+        (3, 3, 2, &[5, 4, 3, 2, 1, 0]), // F E D / C B A  (rotate 180)
+        (4, 3, 2, &[3, 4, 5, 0, 1, 2]), // D E F / A B C  (mirror vertical)
+        (5, 2, 3, &[0, 3, 1, 4, 2, 5]), // A D / B E / C F  (transpose: rot90 CW + flip H)
+        (6, 2, 3, &[3, 0, 4, 1, 5, 2]), // D A / E B / F C  (rotate 90 CW)
+        (7, 2, 3, &[5, 2, 4, 1, 3, 0]), // F C / E B / D A  (transverse: rot270 CW + flip H)
+        (8, 2, 3, &[2, 5, 1, 4, 0, 3]), // C F / B E / A D  (rotate 270 CW)
+    ];
+
+    #[test]
+    fn orientation_table_pixel_exact() {
+        for (raw, w, h, cells) in TABLE {
+            let out = decode_oriented(&photo_with_orientation(raw), None, false, false)
+                .unwrap_or_else(|e| panic!("orientation {raw} decode failed: {e:?}"));
+            assert_eq!(out.dimensions(), (w, h), "orientation {raw} dims");
+            assert_eq!(
+                &out,
+                &expected_image(w, h, cells),
+                "orientation {raw} pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_orientation_values_stay_identity() {
+        for raw in [0u16, 9, 42, 255, 256, 65535] {
+            let out = decode_oriented(&photo_with_orientation(raw), None, false, false)
+                .unwrap_or_else(|e| panic!("orientation {raw} decode failed: {e:?}"));
+            assert_eq!(out.dimensions(), (3, 2), "orientation {raw} dims");
+            assert_eq!(
+                &out,
+                &expected_image(3, 2, &[0, 1, 2, 3, 4, 5]),
+                "orientation {raw} pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_exif_is_identity() {
+        let png = encode_png(&source_image());
+        let out = decode_oriented(&png, None, false, false).expect("decode");
+        assert_eq!(&out, &expected_image(3, 2, &[0, 1, 2, 3, 4, 5]));
+    }
+
+    #[test]
+    fn flip_overrides_compose_after_orientation() {
+        // Orientation 6 first (D A / E B / F C), then the flip_horizontal
+        // override mirrors the columns: A D / B E / C F.
+        let out = decode_oriented(&photo_with_orientation(6), None, true, false).expect("decode");
+        assert_eq!(&out, &expected_image(2, 3, &[0, 3, 1, 4, 2, 5]));
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod exif_dedup_tests {
+    //! FG-③ (C1 ledger): regression guards for the single-parse export chain.
+    //! `parse_probe` counts every `probe_exif` call funnelled through
+    //! `probe_counted`, so the assertions pin the contract "one EXIF field
+    //! parse per exported photo" end to end (render + decode + write-back +
+    //! report), plus the P1-framegeist-exif orientation behavior.
+
+    use super::decode_oriented_with_orientation;
+    use super::{decode_oriented, parse_photo, parse_probe, render_with_report};
+    use super::{OutputFormat, RenderOptions};
+    use std::io::Cursor;
+
+    use image::RgbaImage;
+
+    fn solid_image(color: [u8; 3]) -> RgbaImage {
+        let mut img = RgbaImage::new(4, 4);
+        for px in img.pixels_mut() {
+            *px = image::Rgba([color[0], color[1], color[2], 255]);
+        }
+        img
+    }
+
+    fn encode_png(img: &RgbaImage) -> Vec<u8> {
+        let mut buf = Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut buf, image::ImageFormat::Png)
+            .expect("encode png");
+        buf.into_inner()
+    }
+
+    /// Minimal EXIF TIFF (same fixture mechanism as `orientation_tests`).
+    fn exif_tiff(raw: u16) -> Vec<u8> {
+        let field = exif::Field {
+            tag: exif::Tag::Orientation,
+            ifd_num: exif::In::PRIMARY,
+            value: exif::Value::Short(vec![raw]),
+        };
+        let mut writer = exif::experimental::Writer::new();
+        writer.push_field(&field);
+        let mut buf = Cursor::new(Vec::new());
+        writer.write(&mut buf, false).expect("write exif tiff");
+        buf.into_inner()
+    }
+
+    fn png_photo(raw: u16) -> Vec<u8> {
+        let mut png = encode_png(&solid_image([10, 20, 30]));
+        crate::encode::splice_png_exif(&mut png, &exif_tiff(raw)).expect("splice png exif");
+        png
+    }
+
+    fn jpeg_photo(raw: u16) -> Vec<u8> {
+        let mut jpeg =
+            crate::encode::encode_jpeg_quality100(&solid_image([40, 50, 60])).expect("encode jpeg");
+        crate::encode::splice_exif_app1(&mut jpeg, &exif_tiff(raw)).expect("splice jpeg exif");
+        jpeg
+    }
+
+    /// Minimal overlay template: canvas == photo pixels, no layers, so the
+    /// render stage cannot hide an extra parse inside layout work.
+    fn overlay_template() -> crate::template::Template {
+        crate::template::load_template_from_str(
+            r##"{
+            "meta": {
+                "id": "fg3-dedup", "name": "FG3 Dedup", "version": "1.0.0",
+                "minEngineVersion": "0.1.0", "author": "t", "license": "CC0-1.0",
+                "category": "minimal"
+            },
+            "canvas": { "mode": "overlay" },
+            "layers": []
+        }"##,
+        )
+        .expect("template")
+    }
+
+    /// ① Exporting ONE photo must parse its EXIF exactly once — for both
+    /// splice-based output formats, and the report must come from the
+    /// passthrough (proving the count didn't drop via the whitelist fallback).
+    #[test]
+    fn single_photo_export_parses_exif_exactly_once() {
+        for (format, photo) in [
+            (OutputFormat::Jpeg, jpeg_photo(1)),
+            (OutputFormat::Png, png_photo(1)),
+        ] {
+            parse_probe::reset();
+            let opts = RenderOptions {
+                format,
+                ..RenderOptions::default()
+            };
+            let (out, report) = render_with_report(&photo, &overlay_template(), &opts)
+                .unwrap_or_else(|e| panic!("{format:?} export failed: {e:?}"));
+            assert_eq!(
+                parse_probe::count(),
+                1,
+                "{format:?}: one photo export must parse EXIF exactly once"
+            );
+            let report =
+                report.expect("{format:?}: EXIF write-back must produce a metadata report");
+            assert!(
+                report.passthrough,
+                "{format:?}: valid source EXIF must ride the passthrough path"
+            );
+            let out_block = crate::exif::raw_exif_block(&out)
+                .expect("{format:?}: output must carry the EXIF block");
+            assert!(
+                !out_block.is_empty(),
+                "{format:?}: output EXIF block not empty"
+            );
+        }
+    }
+
+    /// ② Orientation 5/7 through the NEW single-parse chain must be
+    /// pixel-exact against the P1-framegeist-exif reference (`decode_oriented`
+    /// probes the container the old way; `decode_oriented_with_orientation`
+    /// consumes `parse_photo`'s orientation from the lifted TIFF block).
+    #[test]
+    fn orientation_5_and_7_match_the_p1_reference() {
+        for raw in [5u16, 7] {
+            let photo = png_photo(raw);
+            let parsed = parse_photo(&photo);
+            assert_eq!(
+                parsed.info.orientation,
+                Some(raw),
+                "orientation {raw} must survive the single parse"
+            );
+            let expected = decode_oriented(&photo, None, false, false)
+                .unwrap_or_else(|e| panic!("orientation {raw} reference decode failed: {e:?}"));
+            let actual = decode_oriented_with_orientation(
+                &photo,
+                None,
+                false,
+                false,
+                parsed.info.orientation,
+                parsed.icc.as_deref(),
+            )
+            .unwrap_or_else(|e| panic!("orientation {raw} chain decode failed: {e:?}"));
+            assert_eq!(
+                expected.dimensions(),
+                actual.dimensions(),
+                "orientation {raw} dims"
+            );
+            assert_eq!(
+                expected.as_raw(),
+                actual.as_raw(),
+                "orientation {raw} pixels must be byte-exact vs the P1 reference"
+            );
+        }
+    }
+
+    /// ② (end-to-end half): the export chain consumes the parsed orientation
+    /// and the passthrough write-back still normalizes the exported tag to 1.
+    #[test]
+    fn orientation_5_export_normalizes_tag_to_1() {
+        let photo = png_photo(5);
+        let opts = RenderOptions {
+            format: OutputFormat::Png,
+            ..RenderOptions::default()
+        };
+        let (out, _report) =
+            render_with_report(&photo, &overlay_template(), &opts).expect("export");
+        let info = crate::exif::probe_exif(&out).expect("probe output");
+        assert_eq!(
+            info.orientation,
+            Some(1),
+            "exported EXIF Orientation must be normalized to 1"
+        );
+    }
+
+    /// ③ Batch export: each photo parses EXIF exactly once — the cumulative
+    /// counter must read 1, 2, 3 (per-photo, not one global parse).
+    #[test]
+    fn batch_export_parses_once_per_photo() {
+        parse_probe::reset();
+        let opts = RenderOptions {
+            format: OutputFormat::Jpeg,
+            ..RenderOptions::default()
+        };
+        let photos = [jpeg_photo(1), jpeg_photo(6), jpeg_photo(8)];
+        let mut counts = Vec::new();
+        for photo in &photos {
+            render_with_report(photo, &overlay_template(), &opts)
+                .unwrap_or_else(|e| panic!("batch export failed: {e:?}"));
+            counts.push(parse_probe::count());
+        }
+        assert_eq!(
+            counts,
+            vec![1, 2, 3],
+            "each photo must parse EXIF exactly once (per-photo, not global)"
+        );
+    }
+}
+
+// =============================================================================
+// P2 encode-mem (FG-④): byte equality + peak-memory bounds for the encode
+// chain and the photo shadow blur. The "old chain" replicas below are
+// byte-for-byte the pre-change implementations (full-frame clones and the
+// full-canvas shadow layer), so every equality test pins zero regression and
+// every memory test measures old vs new under the same allocator.
+// =============================================================================
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mem_probe {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    thread_local! {
+        static ACTIVE: Cell<bool> = const { Cell::new(false) };
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn account(delta: isize) {
+        // try_with: allocations can still happen while this thread's TLS is
+        // being torn down; accounting there must never panic.
+        let _ = ACTIVE.try_with(|active| {
+            if active.get() {
+                let live = LIVE.get() + delta;
+                LIVE.set(live);
+                if live > 0 {
+                    let live = live as usize;
+                    if live > PEAK.get() {
+                        PEAK.set(live);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Wraps the system allocator and tracks live bytes only on threads that
+    /// opted in through [`measure_peak`]; a plain pass-through otherwise, so
+    /// parallel test threads never pollute a measurement.
+    pub struct TrackingAlloc;
+
+    unsafe impl GlobalAlloc for TrackingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let p = System.alloc(layout);
+            if !p.is_null() {
+                account(layout.size() as isize);
+            }
+            p
+        }
+
+        unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+            account(-(layout.size() as isize));
+            System.dealloc(p, layout);
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            let p = System.alloc_zeroed(layout);
+            if !p.is_null() {
+                account(layout.size() as isize);
+            }
+            p
+        }
+
+        unsafe fn realloc(&self, p: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let q = System.realloc(p, layout, new_size);
+            if !q.is_null() {
+                account(new_size as isize - layout.size() as isize);
+            }
+            q
+        }
+    }
+
+    /// Runs `f` with per-thread allocation accounting enabled and returns
+    /// `(f(), peak_live_bytes)`: the maximum number of bytes concurrently
+    /// allocated on this thread while `f` ran. The input canvas etc.
+    /// allocated before the window are not counted; buffers allocated
+    /// inside and still alive at return are.
+    pub fn measure_peak<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        LIVE.with(|l| l.set(0));
+        PEAK.with(|p| p.set(0));
+        ACTIVE.with(|a| a.set(true));
+        let out = f();
+        let peak = PEAK.with(|p| p.get());
+        ACTIVE.with(|a| a.set(false));
+        (out, peak)
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[global_allocator]
+static MEM_PROBE_ALLOC: mem_probe::TrackingAlloc = mem_probe::TrackingAlloc;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod encode_mem_tests {
+    use super::*;
+    use crate::encode::{
+        encode_jpeg_quality100, encode_jpeg_quality100_flat_over_white, encode_png,
+    };
+    use image::{DynamicImage, ImageFormat};
+    use std::io::Cursor;
+
+    // ------------------------------------------------------------------
+    // Fixtures
+    // ------------------------------------------------------------------
+
+    /// Deterministic canvas with mixed alpha (0/1/64/127/128/253/254/255) so
+    /// one image exercises both the flatten branch and the opaque fast path.
+    fn gradient_canvas(w: u32, h: u32) -> RgbaImage {
+        let mut img = RgbaImage::new(w, h);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let r = (x * 7 + y * 13) % 256;
+            let g = (x * 11 + y * 3) % 256;
+            let b = (x * 5 + y * 17) % 256;
+            let a = match (x + y) % 8 {
+                0 => 255u32,
+                1 => 0,
+                2 => 1,
+                3 => 127,
+                4 => 254,
+                5 => 253,
+                6 => 128,
+                _ => 64,
+            };
+            *p = Rgba([r as u8, g as u8, b as u8, a as u8]);
+        }
+        img
+    }
+
+    fn opaque_canvas(w: u32, h: u32) -> RgbaImage {
+        let mut img = RgbaImage::new(w, h);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = Rgba([
+                (x * 9 % 256) as u8,
+                (y * 23 % 256) as u8,
+                (x * 31 + y * 41 % 256) as u8,
+                255,
+            ]);
+        }
+        img
+    }
+
+    /// Smooth low-frequency canvas (photo-like): the JPEG bitstream stays
+    /// small, so the measured peak is dominated by the encode chain's own
+    /// buffers rather than the output size.
+    fn smooth_canvas(w: u32, h: u32) -> RgbaImage {
+        let mut img = RgbaImage::new(w, h);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let fx = x as f64 / w.max(1) as f64;
+            let fy = y as f64 / h.max(1) as f64;
+            *p = Rgba([
+                ((fx * 192.0 + 32.0) as u8),
+                ((fy * 160.0 + 48.0) as u8),
+                (((fx + fy) * 96.0 + 24.0) as u8),
+                255,
+            ]);
+        }
+        img
+    }
+
+    fn sample_images() -> Vec<RgbaImage> {
+        vec![
+            gradient_canvas(1, 1),
+            gradient_canvas(37, 23),
+            opaque_canvas(16, 12),
+            gradient_canvas(129, 65),
+            gradient_canvas(255, 3),
+        ]
+    }
+
+    fn geo(cw: u32, ch: u32, pad_l: u32, pad_t: u32, pw: u32, ph: u32) -> CanvasGeometry {
+        CanvasGeometry {
+            width: cw,
+            height: ch,
+            pad_left: pad_l,
+            pad_top: pad_t,
+            photo_w: pw,
+            photo_h: ph,
+        }
+    }
+
+    fn shadow(blur: f64, opacity: f64, ox: f64, oy: f64) -> crate::template::Shadow {
+        crate::template::Shadow {
+            enabled: true,
+            blur,
+            opacity,
+            offset_x: ox,
+            offset_y: oy,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Old-chain replicas (the pre-change implementations, byte for byte)
+    // ------------------------------------------------------------------
+
+    /// Pre-change JPEG export path: full-frame flatten clone, then
+    /// `DynamicImage::ImageRgba8(flat.clone()).to_rgb8()` (one more clone +
+    /// RGB buffer), then the same jpeg-encoder call.
+    fn old_jpeg_chain_flat(canvas: &RgbaImage) -> Vec<u8> {
+        let flat = flatten_over_white(canvas);
+        let rgb = DynamicImage::ImageRgba8(flat.clone()).to_rgb8();
+        encode_old_rgb(&rgb)
+    }
+
+    /// Pre-change `encode_jpeg_quality100` on an already-flat canvas.
+    fn old_jpeg_chain_plain(img: &RgbaImage) -> Vec<u8> {
+        let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
+        encode_old_rgb(&rgb)
+    }
+
+    fn encode_old_rgb(rgb: &image::RgbImage) -> Vec<u8> {
+        let (w, h) = (rgb.width(), rgb.height());
+        let mut out = Vec::new();
+        let mut encoder = jpeg_encoder::Encoder::new(&mut out, 100);
+        encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+        encoder
+            .encode(
+                rgb.as_raw(),
+                w as u16,
+                h as u16,
+                jpeg_encoder::ColorType::Rgb,
+            )
+            .unwrap();
+        out
+    }
+
+    /// Pre-change `encode_png`: full-frame clone into a DynamicImage.
+    fn old_png_chain(img: &RgbaImage) -> Vec<u8> {
+        let mut out = Vec::new();
+        DynamicImage::ImageRgba8(img.clone())
+            .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    /// Pre-change `draw_photo_shadow`: full-canvas layer + full-canvas blur
+    /// then composite at (0, 0). Uses the current (behavior-identical)
+    /// `render_shape` / `box_blur_rgba` / `composite_over` building blocks.
+    fn old_draw_photo_shadow(
+        canvas: &mut RgbaImage,
+        geo: &CanvasGeometry,
+        shadow: &crate::template::Shadow,
+        radius_px: f32,
+    ) {
+        let photo_h = geo.photo_h as f32;
+        let dx = shadow.offset_x as f32 * photo_h;
+        let dy = shadow.offset_y as f32 * photo_h;
+        let x = geo.pad_left as f32 + dx;
+        let y = geo.pad_top as f32 + dy;
+        let color = [0u8, 0, 0, (shadow.opacity.clamp(0.0, 1.0) * 255.0) as u8];
+        let mut layer = RgbaImage::new(canvas.width(), canvas.height());
+        render_shape(
+            &mut layer,
+            x,
+            y,
+            geo.photo_w as f32,
+            photo_h,
+            ShapeForm::Rect { radius_px },
+            color,
+            1.0,
+            0.0,
+            0.0,
+        );
+        let blur_px = (shadow.blur as f32 * photo_h).round() as u32;
+        let layer = if blur_px > 0 {
+            box_blur_rgba(&layer, blur_px)
+        } else {
+            layer
+        };
+        composite_over(canvas, &layer, 0, 0, 1.0);
+    }
+
+    // ------------------------------------------------------------------
+    // ① Zero-regression: byte equality against the old implementations
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn jpeg_fused_matches_old_chain_byte_for_byte() {
+        for img in sample_images() {
+            let new = encode_jpeg_quality100_flat_over_white(&img).unwrap();
+            let old = old_jpeg_chain_flat(&img);
+            assert_eq!(
+                new, old,
+                "fused flatten+encode must produce the exact old JPEG bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn jpeg_plain_matches_old_chain_byte_for_byte() {
+        for img in sample_images() {
+            let new = encode_jpeg_quality100(&img).unwrap();
+            let old = old_jpeg_chain_plain(&img);
+            assert_eq!(
+                new, old,
+                "clone-free RGB drop must produce the exact old JPEG bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn png_direct_encoder_matches_old_chain_byte_for_byte() {
+        for img in sample_images() {
+            let new = encode_png(&img).unwrap();
+            let old = old_png_chain(&img);
+            assert_eq!(
+                new, old,
+                "direct PngEncoder::write_image must produce the exact old PNG bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_output_matches_old_pipeline_byte_for_byte() {
+        let canvas = gradient_canvas(129, 97);
+        for format in [OutputFormat::Jpeg, OutputFormat::Png] {
+            let opts = RenderOptions {
+                format,
+                write_exif: false,
+                ..RenderOptions::default()
+            };
+            let (out, report) = encode_output(&canvas, None, &opts).unwrap();
+            assert!(report.is_none());
+            let old = match format {
+                OutputFormat::Jpeg => old_jpeg_chain_flat(&canvas),
+                OutputFormat::Png => old_png_chain(&canvas),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                out, old,
+                "encode_output({format:?}) must produce the exact old pipeline bytes"
+            );
+        }
+    }
+
+    /// The local shadow layer must composite exactly what the old
+    /// full-canvas layer + full-canvas blur composited, for every geometry
+    /// that used to be reachable: centered, edge-clamped, no blur, blur
+    /// reaching the canvas edge, photo covering the whole canvas, negative
+    /// offsets, rounded and sharp corners.
+    #[test]
+    fn local_shadow_blur_matches_full_canvas_byte_for_byte() {
+        let cases: Vec<(u32, u32, CanvasGeometry, crate::template::Shadow, f32)> = vec![
+            (
+                240,
+                180,
+                geo(240, 180, 30, 24, 180, 132),
+                shadow(0.02, 0.5, 0.02, 0.03),
+                12.0,
+            ),
+            (
+                240,
+                180,
+                geo(240, 180, 30, 24, 180, 132),
+                shadow(0.0, 0.5, 0.02, 0.03),
+                12.0,
+            ),
+            (
+                200,
+                150,
+                geo(200, 150, 0, 20, 150, 100),
+                shadow(0.03, 0.6, -0.05, 0.02),
+                8.0,
+            ),
+            (
+                160,
+                160,
+                geo(160, 160, 40, 40, 80, 80),
+                shadow(0.15, 0.4, 0.0, 0.0),
+                0.0,
+            ),
+            (
+                120,
+                120,
+                geo(120, 120, 0, 0, 120, 120),
+                shadow(0.02, 0.5, 0.01, 0.01),
+                24.0,
+            ),
+            (
+                220,
+                160,
+                geo(220, 160, 10, 10, 160, 100),
+                shadow(0.04, 0.7, 0.08, 0.08),
+                0.0,
+            ),
+            (
+                180,
+                140,
+                geo(180, 140, 20, 15, 140, 110),
+                shadow(0.05, 0.45, -0.03, -0.02),
+                16.0,
+            ),
+        ];
+        for (i, (cw, ch, g, sh, radius_px)) in cases.into_iter().enumerate() {
+            let mut old_canvas = gradient_canvas(cw, ch);
+            old_draw_photo_shadow(&mut old_canvas, &g, &sh, radius_px);
+            let mut new_canvas = gradient_canvas(cw, ch);
+            draw_photo_shadow(&mut new_canvas, &g, &sh, radius_px);
+            assert_eq!(
+                old_canvas.as_raw(),
+                new_canvas.as_raw(),
+                "case {i}: local shadow layer must composite the exact old pixels"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // ② Peak-memory upper bounds (allocator live-bytes accounting)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn jpeg_encode_peak_memory_bounded() {
+        let img = gradient_canvas(1600, 1200); // 1.92MP
+        let rgb_bytes = img.width() as usize * img.height() as usize * 3;
+        let (bytes, new_peak) =
+            mem_probe::measure_peak(|| encode_jpeg_quality100_flat_over_white(&img).unwrap());
+        let (_old, old_peak) = mem_probe::measure_peak(|| old_jpeg_chain_flat(&img));
+        // Old chain keeps flat RGBA (4B/px) + DynamicImage clone (4B/px) +
+        // RGB (3B/px) alive simultaneously: >= 10 bytes/px.
+        assert!(
+            old_peak >= 10 * rgb_bytes / 3,
+            "old chain should hold >= 10 bytes/px, measured {old_peak}"
+        );
+        // New chain: one 3-byte/px RGB buffer + the JPEG output (+ slack for
+        // encoder internals and output Vec growth).
+        let bound = rgb_bytes + 2 * bytes.len() + 1024 * 1024;
+        assert!(
+            new_peak <= bound,
+            "fused encode peak {new_peak} exceeds bound {bound} (rgb {rgb_bytes} + out {} + slack)",
+            bytes.len()
+        );
+        assert!(
+            new_peak < old_peak,
+            "fused encode peak {new_peak} must beat the old chain's {old_peak}"
+        );
+        println!(
+            "jpeg 1600x1200 encode peak: old {old_peak} B, new {new_peak} B ({:.1}x less)",
+            old_peak as f64 / new_peak.max(1) as f64
+        );
+    }
+
+    #[test]
+    fn local_shadow_blur_peak_memory_below_one_canvas() {
+        // 2000x1400 canvas (11.2 MB RGBA), 880x640 photo slot, blur 0.02 ->
+        // blur_px 13, local layer ~964x724 (2.8 MB). The new phase must stay
+        // below ONE full-canvas buffer; the old one held ~4 of them.
+        let (cw, ch) = (2000u32, 1400u32);
+        let canvas_bytes = cw as usize * ch as usize * 4;
+        let g = geo(cw, ch, 420, 320, 880, 640);
+        let sh = shadow(0.02, 0.5, 0.02, 0.03);
+        let mut canvas = gradient_canvas(cw, ch);
+        let (_, new_peak) =
+            mem_probe::measure_peak(|| draw_photo_shadow(&mut canvas, &g, &sh, 12.0));
+        // Same convention as the new path: the background canvas is built
+        // outside the measurement window (both callers receive `&mut`).
+        let mut old_canvas = gradient_canvas(cw, ch);
+        let (_, old_peak) =
+            mem_probe::measure_peak(|| old_draw_photo_shadow(&mut old_canvas, &g, &sh, 12.0));
+        assert!(
+            old_peak >= 3 * canvas_bytes,
+            "old shadow phase should hold ~4 full-canvas buffers, measured {old_peak}"
+        );
+        assert!(
+            new_peak < canvas_bytes,
+            "local shadow phase peak {new_peak} must stay below one full-canvas buffer ({canvas_bytes})"
+        );
+        println!(
+            "shadow 2000x1400 phase peak: old {old_peak} B (~{:.1} canvases), new {new_peak} B ({:.2} canvases)",
+            old_peak as f64 / canvas_bytes as f64,
+            new_peak as f64 / canvas_bytes as f64
+        );
+    }
+
+    /// 27MP end-to-end measurement of the encode chain, old vs new, with the
+    /// byte equality pinned in the same test.
+    #[test]
+    fn encode_27mp_peak_memory_old_vs_new() {
+        let (w, h) = (5000u32, 5400u32); // 27.0MP
+        let canvas = gradient_canvas(w, h);
+        let (new_bytes, new_peak) =
+            mem_probe::measure_peak(|| encode_jpeg_quality100_flat_over_white(&canvas).unwrap());
+        let (old_bytes, old_peak) = mem_probe::measure_peak(|| old_jpeg_chain_flat(&canvas));
+        assert_eq!(new_bytes, old_bytes, "27MP JPEG bytes must be identical");
+        let wh = w as usize * h as usize;
+        assert!(
+            old_peak >= 10 * wh,
+            "old chain should hold >= 10 bytes/px at 27MP, measured {old_peak}"
+        );
+        assert!(
+            new_peak <= 3 * wh + 2 * new_bytes.len() + 4 * 1024 * 1024,
+            "new encode peak {new_peak} exceeds the 3 bytes/px + output bound"
+        );
+        assert!(
+            new_peak < old_peak,
+            "new encode peak {new_peak} must beat old {old_peak}"
+        );
+        println!(
+            "27MP JPEG encode peak (noisy content): old {old_peak} B ({:.0} MB), new {new_peak} B ({:.0} MB), saved {:.0} MB ({:.1}x less); jpeg out {} B ({:.0} MB)",
+            old_peak as f64 / 1e6,
+            new_peak as f64 / 1e6,
+            (old_peak - new_peak) as f64 / 1e6,
+            old_peak as f64 / new_peak.max(1) as f64,
+            new_bytes.len(),
+            new_bytes.len() as f64 / 1e6
+        );
+        // Photo-like smooth content: the JPEG output is small, so the peak
+        // is dominated by the chain's own buffers.
+        let smooth = smooth_canvas(w, h);
+        let (s_new_bytes, s_new_peak) =
+            mem_probe::measure_peak(|| encode_jpeg_quality100_flat_over_white(&smooth).unwrap());
+        let (s_old_bytes, s_old_peak) = mem_probe::measure_peak(|| {
+            let flat = flatten_over_white(&smooth);
+            let rgb = DynamicImage::ImageRgba8(flat.clone()).to_rgb8();
+            encode_old_rgb(&rgb)
+        });
+        assert_eq!(s_new_bytes, s_old_bytes, "smooth 27MP JPEG bytes identical");
+        assert!(s_new_peak < s_old_peak);
+        println!(
+            "27MP JPEG encode peak (smooth content): old {s_old_peak} B ({:.0} MB), new {s_new_peak} B ({:.0} MB), saved {:.0} MB ({:.1}x less); jpeg out {} B",
+            s_old_peak as f64 / 1e6,
+            s_new_peak as f64 / 1e6,
+            (s_old_peak - s_new_peak) as f64 / 1e6,
+            s_old_peak as f64 / s_new_peak.max(1) as f64,
+            s_new_bytes.len()
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // ③ Large-image export: no panic, decodable product
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn large_export_27mp_no_panic_and_decodable() {
+        let (w, h) = (5000u32, 5400u32); // 27.0MP
+        let canvas = gradient_canvas(w, h);
+        let opts = RenderOptions {
+            format: OutputFormat::Jpeg,
+            write_exif: false,
+            ..RenderOptions::default()
+        };
+        let (bytes, report) = encode_output(&canvas, None, &opts).unwrap();
+        assert!(report.is_none());
+        assert_eq!(bytes[0], 0xFF, "product must be a JPEG stream (SOI)");
+        assert_eq!(bytes[1], 0xD8);
+        let decoded = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (w, h));
     }
 }

@@ -73,5 +73,5 @@ console.log("\n=== all gates green ===");
 for (const r of results) console.log(`  ${r.label.padEnd(20)} ${r.secs}s`);
 if (withBrowser) {
   console.log("\nNote: E2E and perf need `FG_CDP_PORT` and a browser exposing CDP");
-  console.log("(node tools/serve.mjs 8350 + msedge --headless=new --remote-debugging-port=9237 http://localhost:8350/web/).");
+  console.log("(node tools/serve.mjs 8350 + msedge --headless=new --remote-debugging-port=9241 http://localhost:8350/web/).");
 }

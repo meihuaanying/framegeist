@@ -251,7 +251,7 @@
               }
             }
           },
-          "asset": { "type": "string", "pattern": "^(@builtin/|assets/)[a-zA-Z0-9/._{}-]{1,200}$" },
+          "asset": { "type": "string", "pattern": "^(@builtin/|@user/|assets/)[a-zA-Z0-9/._{}-]{1,200}$" },
           "size": {
             "oneOf": [
               {
@@ -331,6 +331,7 @@
         }
       }
     },
+    "brandKit": { "$ref": "#/definitions/BrandKit" },
     "overrides": { "$ref": "#/definitions/TemplateOverrides" }
   },
   "definitions": {
@@ -390,6 +391,40 @@
           }
         },
         "innerShadow": { "$ref": "#/definitions/InnerShadow" }
+      }
+    },
+    "BrandKit": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "P5 品牌包（host-side）：模板可选的品牌引用。定义由 Web/桌面宿主解析为普通图层后渲染，引擎从不接收该对象（Template 为 deny_unknown_fields，宿主在调用引擎前剥除；见 docs/reports/v1.6.0/PROGRESS.md §12.1.1）。Logo 字节存 IndexedDB（key brandkit:<id>），模板里只保存 @user/brand-kit/<id> 资源引用。导出预设用 brandKitId 引用同一个 id。",
+      "required": ["id"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^bk-[a-z0-9-]{1,48}$" },
+        "name": { "type": "string", "maxLength": 40 },
+        "logo": { "type": "boolean", "description": "是否提供 Logo（字节在本机 IndexedDB，不随模板分发）。" },
+        "watermark": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "品牌包水印覆盖模板水印层（id 以 watermark 开头的 text 层）。",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "text": { "type": "string", "maxLength": 80, "description": "纯文本，或 {model}/{lens}/{year} 等占位符；{year} 在应用时替换。" },
+            "position": { "enum": ["bottom-right", "bottom-left", "bottom-center", "top-right", "top-left", "top-center"] },
+            "color": { "type": "string", "pattern": "^(auto|#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?)$" },
+            "opacity": { "type": "number", "minimum": 0.2, "maximum": 1 }
+          }
+        },
+        "textDefaults": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "填空优先级：单模板手动 tweak > 品牌包 textDefaults > 应用设置默认值。",
+          "properties": {
+            "fontFamily": { "type": "string", "maxLength": 64 },
+            "textColor": { "$ref": "#/definitions/HexColor" },
+            "useColor": { "type": "boolean" }
+          }
+        },
+        "exportPresetId": { "type": "string", "maxLength": 64, "description": "激活品牌包时一并套用的导出预设 id（可为空）。" }
       }
     },
     "TemplateOverrides": {

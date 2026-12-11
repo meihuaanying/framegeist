@@ -32,8 +32,9 @@
       "id": "game-mark",
       "asset": "@builtin/game/honkai",
       "size": {
-        "height": 0.06
+        "height": 0.018633
       },
+      "minHeight": 0.018633,
       "anchor": "top-left",
       "offset": {
         "x": 0.03,

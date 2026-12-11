@@ -342,6 +342,18 @@ const waitStage = async (timeoutMs = 30000) => {
 /* Stage image dimensions once the frame has actually decoded. naturalWidth stays 0 for
    a moment after the render promise resolves (blob set, decode still pending), so never
    read it directly right after waitLabel(). */
+/* Poll an arbitrary page expression until it returns truthy (or time out).
+   Top-level because both the early free-collage checks and the P7 drop tests
+   need to wait for an async render to settle. */
+const waitState = async (expr, timeoutMs = 30000) => {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    const v = await ev(expr);
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  return null;
+};
 const stageDims = async () => await ev(`(async () => {
   const im = document.querySelector("#canvasWrap img");
   for (let k = 0; k < 80 && !(im && im.naturalWidth > 0); k++) await new Promise((r) => setTimeout(r, 50));
@@ -393,16 +405,33 @@ await sendT("Runtime.evaluate", {
   await send("Page.reload", { ignoreCache: true });
   await new Promise((r) => setTimeout(r, 250));
   const boot = await ev(`(async () => {
-    for (let i = 0; i < 200; i++) {
+    // The first paint briefly has an empty #statusText before i18n/boot runs, so
+    // "not 引擎加载中" alone returned too early and the wall section raced boot.
+    for (let i = 0; i < 300; i++) {
       const el = document.getElementById("statusText");
-      if (el && el.textContent !== "\u{5F15}\u{64CE}\u{52A0}\u{8F7D}\u{4E2D}") return el.textContent;
-      await new Promise((r) => setTimeout(r, 150));
+      const fg = window.__fg;
+      const cards = document.querySelectorAll(".wall-card").length;
+      if (el && el.textContent === "就绪" && fg?.state?.templates?.length === 204 && cards >= 180) {
+        return { status: el.textContent, templates: fg.state.templates.length, cards };
+      }
+      await new Promise((r) => setTimeout(r, 100));
     }
-    return document.getElementById("statusText")?.textContent ?? "statusText never appeared";
+    return {
+      status: document.getElementById("statusText")?.textContent ?? "missing",
+      templates: window.__fg?.state?.templates?.length ?? -1,
+      cards: document.querySelectorAll(".wall-card").length,
+    };
   })()`);
-check("boot: ready", boot === "就绪", `status=${boot}`);
+check(
+  "boot: ready",
+  boot?.status === "就绪" && boot?.templates === 204 && boot?.cards >= 180,
+  JSON.stringify(boot),
+);
   const bootMs = (await ev("window.__bootMs")) ?? -1;
   console.log(`info boot: ${bootMs}ms (cold cache; measured, not gated)`);
+  // Page.reload restores the previous scroll offset; lazy wall/thumbnail images
+  // below the fold then stay blank for the early assertions. Start at the top.
+  await ev("window.scrollTo(0, 0)");
 /* ---- 0b. template wall (v0.4.0 first screen) ---- */
 {
   const wall = await ev(`(() => ({
@@ -411,15 +440,20 @@ check("boot: ready", boot === "就绪", `status=${boot}`);
     editorHidden: document.getElementById("editor").classList.contains("hidden"),
     count: document.getElementById("wallCount").textContent,
     tabs: document.querySelectorAll("#wallCats button").length,
+    favChip: !!document.querySelector('#wallCats [data-cat="fav"]'),
+    collectionsChip: !!document.querySelector('#wallCats [data-cat="collections"]'),
   }))()`);
   check("wall: opens as first view", wall.view === "wall" && !wall.wallHidden && wall.editorHidden, JSON.stringify(wall));
   check("wall: 204 templates counted", /204/.test(wall.count), wall.count);
-  check("wall: 27 category tabs (all+mine+25)", wall.tabs === 27, String(wall.tabs));
+  // P4 keeps the initial 27-tab baseline: an empty favorites list and an empty
+  // collection store add no chip. The P4 checks below verify the +1/+2 states.
+  check("wall: 27 category tabs (all+mine+25, no empty P4 chips)", wall.tabs === 27 && !wall.favChip && !wall.collectionsChip, JSON.stringify(wall));
 
   const cards = await ev(`
     (async () => {
       const list = [...document.querySelectorAll(".wall-card")];
       const img = list[0]?.querySelector("img");
+      if (img) img.loading = "eager";
       if (img && !(img.complete && img.naturalWidth)) await new Promise((r) => { img.onload = r; img.onerror = r; setTimeout(r, 5000); });
       const cols = getComputedStyle(document.getElementById("wallGrid")).gridTemplateColumns.split(" ").length;
       return { n: list.length, src: img?.getAttribute("src") ?? "", w: img?.naturalWidth ?? 0, cols };
@@ -511,11 +545,19 @@ const thumbs = await ev(`
   (async () => {
     const imgs = [...document.querySelectorAll(".thumb img")];
     const sample = imgs.slice(0, 6);
-    const sizes = await Promise.all(sample.map(i => new Promise(r => { if (i.complete && i.naturalWidth) r([i.naturalWidth, i.naturalHeight]); else i.onload = () => r([i.naturalWidth, i.naturalHeight]); i.onerror = () => r([0,0]); })));
+    for (const i of sample) i.loading = "eager";
+    const sizes = await Promise.all(sample.map(i => new Promise(r => {
+      const done = () => r([i.naturalWidth, i.naturalHeight]);
+      if (i.complete) return done();
+      // 已进入错误态但 complete 为 true 的图片不会再触发 error；同时加超时兜底，避免整个 E2E 卡死。
+      i.addEventListener("load", done, { once: true });
+      i.addEventListener("error", done, { once: true });
+      setTimeout(done, 5000);
+    })));
     return { count: imgs.length, sizes };
   })()
 `);
-check("thumbnails: loaded", thumbs.sizes.every(([w]) => w > 50), JSON.stringify(thumbs.sizes.slice(0, 3)));
+check("thumbnails: loaded", Array.isArray(thumbs?.sizes) && thumbs.sizes.length === 6 && thumbs.sizes.every(([w]) => w > 50), JSON.stringify(thumbs?.sizes?.slice(0, 3) ?? thumbs));
 
 /* ---- 3. pinned selection visible when filtering ---- */
 await ev(`document.querySelector('#catChips [data-cat="film"]').click()`);
@@ -555,6 +597,171 @@ const stage = await ev(`
 check("stage: image visible without scrolling", stage && stage.fits, JSON.stringify(stage));
 check("stage: coverage >= 55% (fit-width, aspect varies)", stage && stage.coverage >= 55, `coverage=${stage?.coverage}%`);
 await shot("01-frame-dark-24mp");
+
+/* ---- 4b. P8: compare with the original photo ---- */
+{
+  const srcInfo = await ev(`({ src: window.__fg.state.sourceUrl, photos: window.__fg.state.photos.length })`);
+  check("compare: enabled once a photo is loaded", !!(srcInfo && srcInfo.src && srcInfo.photos === 1), JSON.stringify(srcInfo));
+
+  const btnMid = await ev(`(() => { const b = document.getElementById("compareBtn"); if (!b) return null; const r = b.getBoundingClientRect(); return r.width ? { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), disabled: b.disabled } : null; })()`);
+  check("compare: toolbar switch is present and enabled", !!(btnMid && !btnMid.disabled && btnMid.x > 0), JSON.stringify(btnMid));
+
+  if (btnMid) await clickAt(btnMid.x, btnMid.y);
+  await new Promise((r) => setTimeout(r, 250));
+  const shown = await ev(`(() => {
+    const ov = document.getElementById("compareOverlay");
+    const img = document.getElementById("compareImg");
+    const stage = document.querySelector("#canvasWrap img");
+    const btn = document.getElementById("compareBtn");
+    if (!ov || !img || !stage) return null;
+    const r = img.getBoundingClientRect();
+    const sr = stage.getBoundingClientRect();
+    return {
+      visible: !ov.classList.contains("hidden"),
+      src: img.getAttribute("src"),
+      source: window.__fg.state.sourceUrl,
+      natural: img.naturalWidth,
+      w: Math.round(r.width), h: Math.round(r.height),
+      stageW: Math.round(sr.width), stageH: Math.round(sr.height),
+      pressed: btn.getAttribute("aria-pressed"),
+    };
+  })()`);
+  check("compare: toolbar toggle overlays the original photo", !!(shown && shown.visible && shown.natural > 0 && shown.src === shown.source && shown.pressed === "true"), JSON.stringify(shown));
+  const zoneFit = await ev(`(() => {
+    const f = window.__fgEditor?.boxFrame?.();
+    const z = window.__fgEditor?.photoZone?.();
+    const img = document.getElementById("compareImg");
+    const stage = document.querySelector("#canvasWrap img");
+    if (!f || !z || !img || !stage) return null;
+    const tpl = JSON.parse(window.__fg.effectiveTemplateJson());
+    const r = img.getBoundingClientRect();
+    const sr = stage.getBoundingClientRect();
+    const sx = sr.width / f.w;
+    const sy = sr.height / f.h;
+    return {
+      dx: Math.abs(r.left - (sr.left + z.x * sx)),
+      dy: Math.abs(r.top - (sr.top + z.y * sy)),
+      dw: Math.abs(r.width - z.w * sx),
+      dh: Math.abs(r.height - z.h * sy),
+      zone: z, frame: f,
+      mode: tpl.canvas?.mode ?? null,
+      padBottom: tpl.canvas?.padding?.bottom ?? 0,
+    };
+  })()`);
+  check(
+    "compare: the checked template is an extend frame with padding",
+    !!(zoneFit && zoneFit.mode === "extend" && zoneFit.padBottom > 0),
+    JSON.stringify(zoneFit && { mode: zoneFit.mode, padBottom: zoneFit.padBottom }),
+  );
+  check(
+    "compare: overlay matches the photo zone of the rendered frame (<=2px)",
+    !!(zoneFit && zoneFit.dx <= 2 && zoneFit.dy <= 2 && zoneFit.dw <= 2 && zoneFit.dh <= 2),
+    JSON.stringify(zoneFit && { dx: zoneFit.dx, dy: zoneFit.dy, dw: zoneFit.dw, dh: zoneFit.dh, zone: zoneFit.zone, frame: zoneFit.frame }),
+  );
+  const srcNatural = await ev(`(async () => { const im = new Image(); im.src = window.__fg.state.sourceUrl; try { await im.decode(); } catch {} return { w: im.naturalWidth, h: im.naturalHeight }; })()`);
+  check("compare: overlay uses the full-resolution source, not the preview", !!(shown && srcNatural && shown.natural === srcNatural.w), "overlay=" + (shown && shown.natural) + "px source=" + (srcNatural && srcNatural.w) + "x" + (srcNatural && srcNatural.h));
+  await shot("01b-compare-original");
+
+  if (btnMid) await clickAt(btnMid.x, btnMid.y);
+  await new Promise((r) => setTimeout(r, 250));
+  const restored = await ev(`(() => { const ov = document.getElementById("compareOverlay"); const btn = document.getElementById("compareBtn"); return { hidden: ov.classList.contains("hidden"), pressed: btn.getAttribute("aria-pressed") }; })()`);
+  check("compare: toolbar toggle restores the rendered stage", !!(restored && restored.hidden && restored.pressed === "false"), JSON.stringify(restored));
+
+  await ev(`document.activeElement && document.activeElement.blur && document.activeElement.blur()`);
+  const back = { key: "\\", code: "Backslash", windowsVirtualKeyCode: 220, nativeVirtualKeyCode: 220 };
+  await sendT("Input.dispatchKeyEvent", Object.assign({}, back, { type: "keyDown", text: "\\" }));
+  await new Promise((r) => setTimeout(r, 250));
+  const held = await ev(`(() => { const ov = document.getElementById("compareOverlay"); const img = document.getElementById("compareImg"); return { visible: !ov.classList.contains("hidden"), natural: img.naturalWidth }; })()`);
+  check("compare: holding backslash shows the original", !!(held && held.visible && held.natural > 0), JSON.stringify(held));
+  await sendT("Input.dispatchKeyEvent", Object.assign({}, back, { type: "keyUp" }));
+  await new Promise((r) => setTimeout(r, 250));
+  const released = await ev(`document.getElementById("compareOverlay").classList.contains("hidden")`);
+  check("compare: releasing backslash restores the stage", released === true);
+
+  const vpMid = await ev(`(() => { const r = document.getElementById("viewport").getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) }; })()`);
+  await mouse("mousePressed", vpMid.x, vpMid.y, { button: "left", buttons: 1, clickCount: 1 });
+  await new Promise((r) => setTimeout(r, 700));
+  const longShown = await ev(`!document.getElementById("compareOverlay").classList.contains("hidden")`);
+  check("compare: 500ms long press shows the original", longShown === true);
+  await mouse("mouseReleased", vpMid.x, vpMid.y, { button: "left", buttons: 0, clickCount: 1 });
+  await new Promise((r) => setTimeout(r, 250));
+  const longEnd = await ev(`document.getElementById("compareOverlay").classList.contains("hidden")`);
+  check("compare: releasing the long press restores the stage", longEnd === true);
+}
+
+/* ---- 4c. P6: read-only layout guides (default off) ---- */
+{
+  const zoneBtn = await ev(`(() => {
+    const b = document.getElementById("layoutZonesBtn");
+    if (!b) return null;
+    const r = b.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), disabled: b.disabled, pressed: b.getAttribute("aria-pressed") };
+  })()`);
+  const zoneBtnReady = !!(zoneBtn && !zoneBtn.disabled && zoneBtn.pressed === "false");
+  if (zoneBtnReady) await clickAt(zoneBtn.x, zoneBtn.y);
+  await new Promise((r) => setTimeout(r, 300));
+  const onState = await ev(`(() => {
+    const g = document.querySelector("#canvasWrap > .layout-guides");
+    const zones = window.__fgEditor?.zones?.() ?? [];
+    const b = document.getElementById("layoutZonesBtn");
+    return {
+      exists: !!g,
+      hidden: !g || g.classList.contains("hidden"),
+      zones: zones.length,
+      zoneEls: g ? g.querySelectorAll(".layout-zone").length : 0,
+      pressed: b ? b.getAttribute("aria-pressed") : null,
+      layoutOn: window.__fgEditor?.layoutGuidesOn?.() === true,
+    };
+  })()`);
+  check("layout guides: the toggle reveals one box per engine zone", !!(zoneBtnReady && onState && onState.exists && !onState.hidden && onState.layoutOn && onState.pressed === "true" && onState.zones > 0 && onState.zoneEls === onState.zones), JSON.stringify({ zoneBtn, ...onState }));
+  const geom = await ev(`(() => {
+    const f = window.__fgEditor?.boxFrame?.();
+    const zones = window.__fgEditor?.zones?.() ?? [];
+    const boxes = window.__fgEditor?.boxes?.() ?? [];
+    const stage = document.querySelector("#canvasWrap img");
+    if (!f || !stage || !zones.length) return null;
+    const sr = stage.getBoundingClientRect();
+    const sx = sr.width / f.w;
+    const sy = sr.height / f.h;
+    const rect = (el) => { const r = el.getBoundingClientRect(); return { l: r.left, t: r.top, w: r.width, h: r.height }; };
+    const zoneRows = zones.map((z) => {
+      const el = Array.from(document.querySelectorAll("#canvasWrap > .layout-guides .layout-zone")).find((n) => n.dataset.zoneId === z.id) || null;
+      if (!el) return { id: z.id, missing: true };
+      const r = rect(el);
+      return { id: z.id, kind: z.kind, dx: Math.abs(r.l - (sr.left + z.x * sx)), dy: Math.abs(r.t - (sr.top + z.y * sy)), dw: Math.abs(r.w - z.w * sx), dh: Math.abs(r.h - z.h * sy), border: getComputedStyle(el).borderTopStyle, bg: getComputedStyle(el).backgroundColor };
+    });
+    const info = boxes.find((b) => b && b.id === "info-block");
+    const infoEl = document.querySelector("#canvasWrap > .layout-guides .layout-info-block");
+    let infoRow = null;
+    if (info && infoEl) {
+      const r = rect(infoEl);
+      infoRow = { dx: Math.abs(r.l - (sr.left + info.x * sx)), dy: Math.abs(r.t - (sr.top + info.y * sy)), dw: Math.abs(r.w - info.w * sx), dh: Math.abs(r.h - info.h * sy) };
+    }
+    const realWarn = window.__fgEditor?.layoutWarnings?.(boxes, zones, f) ?? [];
+    return { zoneRows, infoRow, hasInfo: !!info, realWarn: realWarn.map((w) => w.code), photo: zones.find((z) => z.kind === "photo" || z.id === "photo")?.id };
+  })()`);
+  const photoRow = geom && geom.zoneRows ? geom.zoneRows.find((r) => r.id === geom.photo) : null;
+  const whiteRow = geom && geom.zoneRows ? geom.zoneRows.find((r) => r.kind === "whitespace") : null;
+  check("layout guides: photo, whitespace and info-block follow engine geometry (<=2px)", !!(geom && photoRow && !photoRow.missing && photoRow.border === "dashed" && whiteRow && !whiteRow.missing && whiteRow.bg !== "rgba(0, 0, 0, 0)" && geom.hasInfo && geom.infoRow && geom.infoRow.dx <= 2 && geom.infoRow.dy <= 2 && geom.infoRow.dw <= 2 && geom.infoRow.dh <= 2 && geom.zoneRows.every((r) => !r.missing && r.dx <= 2 && r.dy <= 2 && r.dw <= 2 && r.dh <= 2) && !geom.realWarn.length), JSON.stringify(geom));
+  await shot("04-layout-guides");
+  if (zoneBtn) await clickAt(zoneBtn.x, zoneBtn.y);
+  await new Promise((r) => setTimeout(r, 300));
+  const offState = await ev(`(() => {
+    const g = document.querySelector("#canvasWrap > .layout-guides");
+    const b = document.getElementById("layoutZonesBtn");
+    return { hidden: !g || g.classList.contains("hidden"), children: g ? g.childElementCount : 0, pressed: b ? b.getAttribute("aria-pressed") : null, layoutOn: window.__fgEditor?.layoutGuidesOn?.() === true };
+  })()`);
+  check("layout guides: turning the toggle off clears the layer", !!(offState && offState.hidden && offState.children === 0 && offState.pressed === "false" && !offState.layoutOn), JSON.stringify(offState));
+  const warnings = await ev(`(() => {
+    const f = { w: 1000, h: 1000 };
+    const zones = [{ id: "photo", kind: "photo", x: 0, y: 0, w: 400, h: 300 }];
+    const outside = window.__fgEditor.layoutWarnings({ id: "info-block", x: -20, y: 10, w: 200, h: 100 }, zones, f);
+    const overlap = window.__fgEditor.layoutWarnings({ id: "info-block", x: 50, y: 50, w: 200, h: 100 }, zones, f);
+    const clean = window.__fgEditor.layoutWarnings({ id: "info-block", x: 600, y: 600, w: 100, h: 80 }, zones, f);
+    return { outside: outside.map((w) => w.code), overlap: overlap.map((w) => w.code), clean: clean.length };
+  })()`);
+  check("layout warnings: synthetic boxes report outside and overlap", !!(warnings && warnings.outside.includes("info-block-outside") && warnings.overlap.includes("info-block-overlap") && warnings.clean === 0), JSON.stringify(warnings));
+}
 
 /* ---- 5. aspect override ---- */
 await ev(`document.getElementById("aspectSelect").value = "1:1"; document.getElementById("aspectSelect").dispatchEvent(new Event("change"))`);
@@ -671,20 +878,38 @@ await ev(`document.getElementById("modeCollage").click()`);
 await new Promise((r) => setTimeout(r, 400));
 await inject([PHOTO_A, PHOTO_B, PHOTO_C, PHOTO_D]);
 const collageLabel = await waitLabel(60000);
-check("collage: renders", collageLabel.includes("ms"), collageLabel);
+// Drain the four-photo import before the next mode switch: waitLabel can return
+// on the first intermediate render, and a still-landing collage photo then leaked
+// into the batch check below (state went 2 -> 3 while the button was read).
+const collageReady = await waitState(`(() => {
+  const s = window.__fg.state;
+  return s.mode === "collage" && s.photos.length === 4 &&
+    s.renderDone === s.renderReq && s.stagePainted === s.stageSeq && { n: s.photos.length };
+})()`, 30000);
+await waitStage(30000);
+if (!collageReady) console.log("collage: four photos did not settle");
+check("collage: renders", collageLabel.includes("ms") && !!collageReady, collageLabel);
 await shot("04-collage-dark");
 
 /* ---- 15. batch export (frame mode, 2 photos, no dialogs) ---- */
 await ev(`document.getElementById("modeFrame").click()`);
 await new Promise((r) => setTimeout(r, 300));
 await inject([PHOTO_A, PHOTO_B]);
+// The mode switch starts a render of its own, so waitLabel can return before the
+// async import lands and the batch button is still the stale/hidden one. Wait
+// for the actual two-photo frame state before reading the button.
+const batchReady = await waitState(`(() => {
+  const b = document.getElementById("exportBatchBtn");
+  return window.__fg.state.mode === "frame" && window.__fg.state.photos.length === 2 &&
+    b && !b.classList.contains("hidden") && { n: window.__fg.state.photos.length };
+})()`, 30000);
 await waitLabel(30000);
 const batchVisible = await ev(`(async () => {
   let el = null;
   for (let i = 0; i < 24; i++) { el = document.getElementById("exportBatchBtn"); if (el) break; await new Promise((r) => setTimeout(r, 250)); }
   return { hidden: el ? el.classList.contains("hidden") : null, text: el ? el.textContent.trim() : null, photos: window.__fg.state.photos.length, mode: window.__fg.state.mode };
 })()`);
-check("batch: button visible with 2 photos", batchVisible?.hidden === false, JSON.stringify({ photos: batchVisible?.photos, mode: batchVisible?.mode, hidden: batchVisible?.hidden, text: batchVisible?.text }));
+check("batch: button visible with 2 photos", !!batchReady && batchVisible?.photos === 2 && batchVisible?.hidden === false, JSON.stringify({ batchReady, photos: batchVisible?.photos, mode: batchVisible?.mode, hidden: batchVisible?.hidden, text: batchVisible?.text }));
 
 /* ---- 16. import .fgt round-trip ---- */
 // build a store-only zip fixture in node (mirrors app.js format)
@@ -792,12 +1017,25 @@ function makeFgt(jsonBuf) {
   await new Promise((r) => setTimeout(r, 300));
   await ev(`document.querySelectorAll(".thumb")[0].click()`);
   await waitLabel(30000);
-  const hash = () => ev(`(() => { const b = window.__fg.state.lastRender; let h = 0; for (let i = 0; i < b.length; i += 97) h = (h * 31 + b[i]) >>> 0; return h; })()`);
+  // The brandmark asset is driven by EXIF. An earlier check can leave a photo with
+  // no detectable brand, in which case the layer is absent and toggling the logo
+  // cannot move pixels. Seed a Sony EXIF fixture and wait for that exact photo.
+  await inject([PHOTO_A]);
+  const branded = await waitState(`(() => {
+    const s = window.__fg.state;
+    return s.photos.length === 1 && s.photos[0]?.name === "sample-landscape.jpg" &&
+      s.renderDone === s.renderReq && s.stagePainted === s.stageSeq && { req: s.renderReq };
+  })()`, 30000);
+  await waitLabel(30000);
+  if (!branded) console.log("brand: branded fixture did not settle");
+  const hash = () => ev(`(() => { const b = window.__fg.state.lastRender; let h = 2166136261; for (let i = 0; i < b.length; i++) { h ^= b[i]; h = Math.imul(h, 16777619) >>> 0; } return h; })()`);
+  await ev(`window.__fg.setShowLogo(true)`);
+  await waitLabel(30000);
   const withLogo = await hash();
   await ev(`window.__fg.setShowLogo(false)`);
   await waitLabel(30000);
   const withoutLogo = await hash();
-  check("brand: logo toggles real pixels", withLogo !== withoutLogo, `${withLogo} vs ${withoutLogo}`);
+  check("brand: logo toggles real pixels", !!branded && withLogo !== withoutLogo, `${withLogo} vs ${withoutLogo}`);
   await ev(`window.__fg.setShowLogo(true)`);
   await waitLabel(30000);
 }
@@ -1038,31 +1276,54 @@ await ev(`(async () => {
 
 /* 28. v0.5 editor: drag with snapping + commit (v0.9.4: real CDP input) */
 {
-  const r = await ev(`(() => {
+  const r = await ev(`(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const fg = window.__fg;
+    // Earlier tests can leave collage mode or a zoomed/panned stage. A drag on
+    // an off-stage layer centre silently does nothing; start from a fitted,
+    // stable frame-mode stage before deriving client coordinates.
+    document.getElementById("modeFrame")?.click();
+    await sleep(300);
+    document.getElementById("zoomFit")?.click();
+    await sleep(300);
+    fg.fitStage();
+    await sleep(300);
     const img = document.querySelector("#canvasWrap img");
     if (!img) return { error: "no stage" };
+    for (let i = 0; i < 80 && !(img.complete && img.naturalWidth > 0); i++) await sleep(100);
     const row = document.querySelector("#layerList .layer-row.on") || document.querySelector("#layerList .layer-row");
     row.click();
+    await sleep(200);
     const id = row.dataset.id;
     const f = window.__fgEditor.boxFrame();
     const b = window.__fgBoxes().find((x) => x.id === id);
     if (!b || !f) return { error: "no box" };
     const rect = img.getBoundingClientRect();
+    const vp = document.getElementById("viewport").getBoundingClientRect();
+    const sx = rect.left + ((b.x + b.w / 2) / f.w) * rect.width;
+    const sy = rect.top + ((b.y + b.h / 2) / f.h) * rect.height;
+    const hitEl = document.elementFromPoint(sx, sy);
+    const hit = hitEl ? { tag: hitEl.tagName, id: hitEl.id || "", cls: typeof hitEl.className === "string" ? hitEl.className : "" } : null;
+    const onStage = sx >= vp.left && sx <= vp.right && sy >= vp.top && sy <= vp.bottom &&
+      (hitEl === img || (hitEl?.closest?.(".edit-overlay") && !hitEl.closest(".handle") && !hitEl.closest(".crop-rect")));
     return {
-      id,
-      sx: rect.left + ((b.x + b.w / 2) / f.w) * rect.width,
-      sy: rect.top + ((b.y + b.h / 2) / f.h) * rect.height,
+      id, hit, onStage,
+      sx, sy,
       tx: rect.left + rect.width / 2,
       ty: rect.top + rect.height / 2,
+      rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+      vp: { left: vp.left, top: vp.top, right: vp.right, bottom: vp.bottom },
       W: f.w, H: f.h,
     };
   })()`);
   if (r?.error) console.log("PROBE-WARN:", r.error);
   let drag = null;
-  if (r && !r.error) {
+  if (r && !r.error && r.onStage) {
     const labelBefore = await ev(`document.getElementById("stageLabel").textContent`);
     await dragAt(r.sx, r.sy, r.tx, r.ty);
     await waitLabel(30000, labelBefore);
+    await waitStage(15000);
+    await new Promise((r) => setTimeout(r, 300));
     drag = await ev(`(() => {
       const b = window.__fgBoxes().find((x) => x.id === ${JSON.stringify(r?.id ?? "")});
       return b ? { cx: b.x + b.w / 2, cy: b.y + b.h / 2 } : null;
@@ -1070,7 +1331,7 @@ await ev(`(async () => {
   }
   check(
     "editor: drag snaps layer to canvas center",
-    !!r && !r.error && !!drag && Math.abs(drag.cx - r.W / 2) < 5 && Math.abs(drag.cy - r.H / 2) < 5,
+    !!r && !r.error && r.onStage === true && !!drag && Math.abs(drag.cx - r.W / 2) < 5 && Math.abs(drag.cy - r.H / 2) < 5,
     JSON.stringify({ ...r, drag }),
   );
 }
@@ -1302,7 +1563,13 @@ await ev(`(async () => {
   check("free collage: photos staged in collage mode", staged.includes("ms"), staged);
 
   await ev(`(() => { const cb = document.getElementById("freeMode"); cb.checked = true; cb.dispatchEvent(new Event("change")); })()`);
-  await new Promise((r) => setTimeout(r, 1200));
+  // The 4:3 collage render can take >1.2s on a busy machine; wait for the
+  // double-buffered stage to actually paint the new spec before measuring.
+  await waitState(`(() => {
+    const s = window.__fg.state;
+    const img = document.querySelector("#canvasWrap img");
+    return s.stagePainted === s.stageSeq && img?.naturalWidth === 1600 && { req: s.renderReq };
+  })()`, 30000);
   const spec = await ev(`(() => {
     const s = window.__fg.freeSpec();
     const img = document.querySelector("#canvasWrap img");
@@ -2151,13 +2418,30 @@ const hexRgb = (h) => {
     const storedOf = () => localStorage.getItem("fg-tpl-edits-v1") || "{}";
     const stored0 = JSON.parse(storedOf())[window.__fg.state.templateId] ?? "{}";
     const cal0 = readCal(stored0);
-    const before = ${RENDER_HASH};
+    const st = window.__fg.state;
+    const hash = () => ${RENDER_HASH};
+    const settle = async () => {
+      for (let i = 0; i < 150; i++) {
+        if (st.lastRender && st.renderDone === st.renderReq && st.stagePainted === st.stageSeq) break;
+        await sleep(100);
+      }
+      await sleep(100);
+    };
+    await settle();
+    const before = hash();
     const btns = [...document.querySelectorAll("#propsBody .cal-preset")];
     const hasWeek = btns.some((b) => b.dataset.view === "week");
+    const req0 = st.renderReq;
     btns.find((b) => b.dataset.view === "week").click();
-    await sleep(900);
+    // A fixed 900ms sleep can return before the week-view render lands; wait
+    // for a render newer than the click, then hash the settled buffer.
+    for (let i = 0; i < 150; i++) {
+      if (st.renderDone >= req0 + 1 && st.renderDone === st.renderReq && st.stagePainted === st.stageSeq) break;
+      await sleep(100);
+    }
+    await sleep(150);
     const cal1 = readCal(JSON.parse(storedOf())[window.__fg.state.templateId]);
-    const after = ${RENDER_HASH};
+    const after = hash();
     const swatch = document.querySelector('#propsBody .cal-accents .swatch[data-color="#1772F6"]');
     if (!swatch) return { error: "no accent swatch" };
     swatch.click();
@@ -3114,7 +3398,16 @@ let EXIF_TEXT_ID = null;
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const fg = window.__fg;
     const TPL = "classic-watermark-single-row";
+    // Layer pass-through is a frame-mode interaction. Earlier checks can leave
+    // collage mode active, where boxes exist but clicks do not select layers.
+    document.getElementById("modeFrame")?.click();
+    await sleep(400);
     await fg.useTemplate(TPL);
+    // Earlier checks may leave the stage zoomed/panned (locateSelected). The
+    // overlap point is then off-screen, and a real click there hits nothing.
+    // This check is about hit-testing, not zoom, so start from a fitted stage.
+    document.getElementById("zoomFit")?.click();
+    await sleep(300);
     // v0.9.4: wait for the template switch + its render to actually land before
     // reading boxes — a fixed sleep could capture the previous template's geometry.
     for (let i = 0; i < 150; i++) {
@@ -3141,7 +3434,14 @@ let EXIF_TEXT_ID = null;
       await sleep(100);
     }
     if (!img) return { skip: true, reason: "no loaded stage image" };
+    // Fit the whole frame into #viewport before deriving click coordinates. The
+    // overlap can sit near the frame edge; while zoomed/panned it lands outside
+    // the visible viewport (or under the export bar), so a real click hits no
+    // canvas at all. fitStage is idempotent and exposed on __fg.
+    fg.fitStage();
+    await sleep(300);
     const r = img.getBoundingClientRect();
+    const vp = document.getElementById("viewport").getBoundingClientRect();
     const others = boxes.filter((b) => b.type !== "group");
     const inside = (b, x, y) => x >= b.x && x <= b.x + b.w && y >= b.y && y <= b.y + b.h;
     // v0.9.4: the second click lands while the first click's selection handles
@@ -3173,16 +3473,46 @@ let EXIF_TEXT_ID = null;
       }
     }
     if (!pt) return { skip: true };
-    return { ids, pt };
+    const screen = { x: r.left + (pt.x / f.w) * r.width, y: r.top + (pt.y / f.h) * r.height };
+    const hitEl = document.elementFromPoint(screen.x, screen.y);
+    const hit = hitEl ? { tag: hitEl.tagName, id: hitEl.id || "", cls: typeof hitEl.className === "string" ? hitEl.className : "" } : null;
+    const visible = screen.x >= vp.left && screen.x <= vp.right && screen.y >= vp.top && screen.y <= vp.bottom && hit?.tag === "IMG";
+    return { ids, pt, screen, visible, hit, viewport: { top: vp.top, bottom: vp.bottom } };
   })()`);
   let pass = { skip: passPrep?.skip === true, reason: passPrep?.reason };
   if (passPrep && !passPrep.skip && passPrep.pt) {
-    // real input: two clicks at the same overlapping point cycle the layers
-    const pointAt = () => ev(`(() => { const im = document.querySelector("#canvasWrap img"); const f = window.__fgEditor.boxFrame(); if (!im || !f) return null; const r = im.getBoundingClientRect(); return { x: r.left + (${passPrep.pt.x} / f.w) * r.width, y: r.top + (${passPrep.pt.y} / f.h) * r.height }; })()`);
-    const p1 = await pointAt();
+    // real input: two clicks at the same overlapping point cycle the layers.
+    // Recompute from the live stage image and require elementFromPoint to be that
+    // exact <img> immediately before each click. useTemplate/render swaps the stage
+    // asynchronously; a coordinate captured before a swap can land on <html>.
+    const pointAt = () => ev(`(() => {
+      const im = document.querySelector("#canvasWrap img");
+      const f = window.__fgEditor.boxFrame();
+      if (!im || !f || !im.complete || !im.naturalWidth) return null;
+      const r = im.getBoundingClientRect();
+      const vp = document.getElementById("viewport").getBoundingClientRect();
+      const x = r.left + (${passPrep.pt.x} / f.w) * r.width;
+      const y = r.top + (${passPrep.pt.y} / f.h) * r.height;
+      if (x < vp.left || x > vp.right || y < vp.top || y > vp.bottom) return null;
+      const hit = document.elementFromPoint(x, y);
+      // The first click flips .edit-overlay to editing/pointer-events:auto so it
+      // becomes the hit target even though the delegated click still reaches the
+      // stage. Accept the overlay (but not a handle/crop rect that swallows it).
+      const ok = hit === im || (hit?.closest?.(".edit-overlay") && !hit.closest(".handle") && !hit.closest(".crop-rect"));
+      return ok ? { x, y } : null;
+    })()`);
+    const nextPoint = async () => {
+      for (let i = 0; i < 80; i++) {
+        const p = await pointAt();
+        if (p) return p;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      return null;
+    };
+    const p1 = await nextPoint();
     if (p1) await clickAt(p1.x, p1.y);
     const first = await ev(`window.__fgEditor.debug().selected[0]`);
-    const p2 = await pointAt();
+    const p2 = await nextPoint();
     if (p2) await clickAt(p2.x, p2.y);
     const second = await ev(`window.__fgEditor.debug().selected[0]`);
     pass = { ...passPrep, first, second, cycled: first !== second && (passPrep.ids ?? []).includes(first) && (passPrep.ids ?? []).includes(second) };
@@ -3683,6 +4013,353 @@ check(
   Array.isArray(grouped?.nestedFont?.family) && grouped.nestedFont.family.length === 1,
   `nested font after save: ${JSON.stringify(grouped?.nestedFont)}`,
 );
+
+/* ---- P7: clipboard paste + canvas drop insertion ---- */
+{
+  await ev(`(async () => { window.__fg.showEditor(); await window.__fg.useTemplate("classic-watermark-single-row"); })()`);
+  await inject([PHOTO_24MP]);
+  // inject resolves when the file is handed to the input, not when the async
+  // acceptFiles pipeline has pushed the photo. Pasting before that settles made
+  // the 24MP photo land after the paste clear, leaving two photos.
+  const seeded = await waitState(`(() => {
+    const s = window.__fg.state;
+    return s.photos.length === 1 && s.photos[0]?.name === "photo-24mp.jpg" &&
+      s.stagePainted === s.stageSeq && { req: s.renderReq };
+  })()`);
+  await waitLabel(30000);
+  await waitStage(30000);
+  if (!seeded) console.log("P7 paste: the 24MP seed did not settle before paste");
+
+  const pasteInfo = await ev(`(async () => {
+    const c = document.createElement("canvas"); c.width = 640; c.height = 480;
+    const g = c.getContext("2d");
+    g.fillStyle = "#c33"; g.fillRect(0, 0, 640, 480);
+    g.fillStyle = "#fff"; g.font = "40px sans-serif"; g.fillText("PASTE", 210, 250);
+    const blob = await new Promise((r) => c.toBlob(r, "image/png"));
+    const file = new File([blob], "clipboard-paste.png", { type: "image/png" });
+    const dt = new DataTransfer(); dt.items.add(file);
+    document.body.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+    return { size: blob.size };
+  })()`);
+  const pastedState = await waitState(`(() => {
+    const s = window.__fg.state;
+    return s.photos.length === 1 && s.photos[0]?.name === "clipboard-paste.png" &&
+      s.stagePainted === s.stageSeq && { req: s.renderReq };
+  })()`);
+  const pasteLabel = await waitLabel(30000);
+  await waitStage(30000);
+  const pasted = await ev(`(() => {
+    const s = window.__fg.state;
+    return { n: s.photos.length, name: s.photos[0]?.name ?? null, painted: s.stagePainted === s.stageSeq, label: document.getElementById("stageLabel").textContent };
+  })()`);
+  check(
+    "P7 paste: a clipboard image loads through the normal photo pipeline",
+    !!(
+      seeded &&
+      pastedState &&
+      pasteInfo &&
+      pasteInfo.size > 0 &&
+      pasted &&
+      pasted.n === 1 &&
+      pasted.name === "clipboard-paste.png" &&
+      pasted.painted
+    ),
+    JSON.stringify({ seeded, pastedState, pasted }) + " label=" + pasteLabel,
+  );
+  await shot("P7-paste");
+
+  await ev(`document.getElementById("modeCollage").click()`);
+  await new Promise((r) => setTimeout(r, 400));
+  await ev(`(() => { const el = document.getElementById("freeMode"); el.checked = true; el.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+  await new Promise((r) => setTimeout(r, 600));
+  const freeOn = await ev(`window.__fg.state.freeCollage === true && window.__fg.state.mode === "collage"`);
+  await inject([PHOTO_A, PHOTO_B, PHOTO_C]);
+  const freeReady = await waitState(`(() => {
+    const s = window.__fg.state;
+    const items = window.__fg.freeSpec()?.items ?? [];
+    return s.photos.length === 3 && items.length === 3 && s.stagePainted === s.stageSeq &&
+      { req: s.renderReq };
+  })()`);
+  await waitLabel(30000);
+  await waitStage(30000);
+  await new Promise((r) => setTimeout(r, 400));
+
+  // The zoomed stage can extend past #viewport; a drop coordinate outside it is
+  // delivered to the sidebar instead. Anchor the drag at 60%/45% of the visible
+  // img ∩ viewport rectangle and assert insertion against the same point.
+  const dropPoint = await ev(`(() => {
+    const im = document.querySelector("#canvasWrap img");
+    const vp = document.getElementById("viewport");
+    const ir = im.getBoundingClientRect(), vr = vp.getBoundingClientRect();
+    const left = Math.max(ir.left, vr.left), top = Math.max(ir.top, vr.top);
+    const right = Math.min(ir.right, vr.right), bottom = Math.min(ir.bottom, vr.bottom);
+    const x = Math.round(left + (right - left) * 0.6);
+    const y = Math.round(top + (bottom - top) * 0.45);
+    return {
+      x, y,
+      nx: (x - ir.left) / ir.width,
+      ny: (y - ir.top) / ir.height,
+      hit: document.elementFromPoint(x, y)?.tagName ?? null,
+    };
+  })()`);
+  const dragData = { items: [], files: [PHOTO_D], dragOperationsMask: 1 };
+  await sendT("Input.dispatchDragEvent", { type: "dragEnter", x: dropPoint.x, y: dropPoint.y, data: dragData }, 15000);
+  await sendT("Input.dispatchDragEvent", { type: "dragOver", x: dropPoint.x, y: dropPoint.y, data: dragData }, 15000);
+  let preview = null;
+  for (let i = 0; i < 20; i++) {
+    preview = await ev(`(() => {
+      const el = document.getElementById("dropPreview");
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { hidden: el.classList.contains("hidden"), cls: el.className, w: Math.round(r.width), h: Math.round(r.height) };
+    })()`);
+    if (preview && !preview.hidden) break;
+    if (i === 5) {
+      await sendT("Input.dispatchDragEvent", { type: "dragOver", x: dropPoint.x, y: dropPoint.y, data: dragData }, 15000);
+    }
+    await new Promise((r) => setTimeout(r, 150));
+  }
+  check(
+    "P7 drop: hovering an external file shows the insertion preview",
+    !!(
+      freeOn &&
+      freeReady &&
+      dropPoint &&
+      dropPoint.hit === "IMG" &&
+      preview &&
+      !preview.hidden &&
+      preview.cls.includes("free") &&
+      preview.w >= 20 &&
+      preview.h >= 20
+    ),
+    JSON.stringify({ freeOn, freeReady, dropPoint, preview }),
+  );
+  await shot("P7-drop-preview");
+
+  await sendT("Input.dispatchDragEvent", { type: "drop", x: dropPoint.x, y: dropPoint.y, data: dragData }, 15000);
+  const droppedState = await waitState(`(() => {
+    const s = window.__fg.state;
+    const items = window.__fg.freeSpec()?.items ?? [];
+    return s.photos.length === 4 && items.length === 4 && { req: s.renderReq };
+  })()`, 30000);
+  const dropped = await ev(`(() => {
+    const s = window.__fg.state;
+    const items = window.__fg.freeSpec()?.items ?? [];
+    const last = items[items.length - 1];
+    return { n: s.photos.length, items: items.length, photo: last?.photo, x: last?.x, y: last?.y, name: s.photos[s.photos.length - 1]?.name };
+  })()`);
+  await waitLabel(30000);
+  await waitStage(30000);
+  const previewAfter = await ev(`document.getElementById("dropPreview").classList.contains("hidden")`);
+  check(
+    "P7 drop: a file dropped on the canvas is inserted at the drop point",
+    !!(
+      droppedState &&
+      dropped &&
+      dropped.n === 4 &&
+      dropped.items === 4 &&
+      dropped.photo === 3 &&
+      dropped.name === "sample-noexif.png" &&
+      Math.abs(dropped.x - dropPoint.nx) <= 0.02 &&
+      Math.abs(dropped.y - dropPoint.ny) <= 0.02 &&
+      previewAfter === true
+    ),
+    JSON.stringify({ dropped, dropPoint }) + " previewHidden=" + previewAfter,
+  );
+}
+
+/* ---- P4: template favorites + collections ---- */
+{
+  const p4Pause = (ms = 250) => new Promise((r) => setTimeout(r, ms));
+  const p4State = async () => await ev(`(() => {
+    const fg = window.__fg;
+    const cats = [...document.querySelectorAll("#wallCats button")].map((b) => b.dataset.cat);
+    const baseTabs = cats.filter((c) => c !== "fav" && c !== "collections").length;
+    return {
+      view: fg.state.view,
+      tabs: cats.length,
+      baseTabs,
+      cats,
+      cards: [...document.querySelectorAll(".wall-card")].map((c) => c.dataset.id),
+      count: document.getElementById("wallCount").textContent,
+      fav: fg.templateFavorites(),
+      cols: fg.templateCollections(),
+      active: fg.activeCollectionId(),
+      bar: !document.getElementById("collectionBar").classList.contains("hidden"),
+      select: document.getElementById("collectionSelect").value,
+    };
+  })()`);
+  const p4Rect = async (selector) => await ev(`(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return null;
+    el.scrollIntoView({ block: "center", inline: "center" });
+    const r = el.getBoundingClientRect();
+    return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), w: Math.round(r.width), h: Math.round(r.height) };
+  })()`);
+  const p4Click = async (selector) => {
+    const before = await p4Rect(selector);
+    if (!before) return false;
+    await p4Pause(80);
+    const rect = await p4Rect(selector) ?? before;
+    await clickAt(rect.x, rect.y);
+    await p4Pause(280);
+    return true;
+  };
+  const p4Reset = async () => {
+    await ev(`localStorage.removeItem("fg-tpl-fav-v1"); localStorage.removeItem("fg-tpl-collections-v1"); window.__fg.showWall(); window.__fg.reloadTemplateLibrary(); true`);
+    await p4Pause(450);
+  };
+
+  await p4Reset();
+  const empty = await p4State();
+  check(
+    "P4 favorites: an empty library hides the favorites and collections chips",
+    empty.view === "wall" && empty.cards.length === 204 && empty.tabs === empty.baseTabs &&
+      !empty.cats.includes("fav") && !empty.cats.includes("collections") &&
+      empty.fav.length === 0 && empty.cols.length === 0,
+    JSON.stringify(empty),
+  );
+
+  const starredId = empty.cards[0];
+  const starSel = ".wall-card[data-id=" + JSON.stringify(starredId) + "] .wall-fav";
+  const starClicked = await p4Click(starSel);
+  const starred = await p4State();
+  const starAria = await ev(`document.querySelector(${JSON.stringify(starSel)})?.getAttribute("aria-pressed")`);
+  check(
+    "P4 favorites: the card star persists an id reference and adds one chip",
+    starClicked && starred.tabs === starred.baseTabs + 1 && starred.cats.includes("fav") &&
+      starred.fav.length === 1 && starred.fav[0] === starredId && starred.cards.length === 204 &&
+      starAria === "true",
+    JSON.stringify({ starClicked, starred, starAria }),
+  );
+
+  const favClicked = await p4Click("#wallCats [data-cat=fav]");
+  const favView = await p4State();
+  check(
+    "P4 favorites: the favorites chip filters the wall to the starred template",
+    favClicked && favView.cards.length === 1 && favView.cards[0] === starredId &&
+      favView.count.replace(/[^0-9]/g, "") === "1" && favView.tabs === favView.baseTabs + 1,
+    JSON.stringify(favView),
+  );
+  await shot("P4-favorites");
+
+  await p4Click("#wallCats [data-cat=all]");
+  const newClicked = await p4Click("#wallCollectionNew");
+  const dialogOpen = await ev(`!document.getElementById("collectionDialog").classList.contains("hidden")`);
+  await ev(`(() => { const i = document.getElementById("collectionName"); i.value = "E2E Picks"; i.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+  await p4Click("#collectionSave");
+  const created = await p4State();
+  const coll = created.cols[0];
+  const collId = coll?.id ?? "";
+  check(
+    "P4 collections: creating a collection stores only a name and an ordered id list",
+    newClicked && dialogOpen && !!coll && coll.name === "E2E Picks" && coll.ids.length === 0 &&
+      created.tabs === created.baseTabs + 2 && created.cats.includes("collections"),
+    JSON.stringify({ newClicked, dialogOpen, created }),
+  );
+
+  const addIds = created.cards.filter((id) => id !== starredId).slice(0, 2);
+  const addLog = [];
+  for (const id of addIds) {
+    const cardSel = ".wall-card[data-id=" + JSON.stringify(id) + "] .wall-collect";
+    const collectClicked = await p4Click(cardSel);
+    let pickClicked = false;
+    if (collId) {
+      const pickSel = ".pick-chip[data-collection=" + JSON.stringify(collId) + "]";
+      const pickRect = await p4Rect(pickSel);
+      if (pickRect) { await clickAt(pickRect.x, pickRect.y); pickClicked = true; }
+    }
+    await p4Pause(300);
+    const pickState = await ev(`(() => ({
+      dialog: !document.getElementById("collectionPick").classList.contains("hidden"),
+      on: !!document.querySelector(".pick-chip.on"),
+      count: document.querySelectorAll(".pick-chip").length,
+    }))()`);
+    addLog.push({ collectClicked, pickClicked, ...pickState });
+    await p4Click("#collectionPickDone");
+    await p4Pause(150);
+  }
+  const added = await p4State();
+  const addedLs = await ev(`JSON.parse(localStorage.getItem("fg-tpl-collections-v1") || "[]")`);
+  check(
+    "P4 collections: collect buttons append template ids in order",
+    addIds.length === 2 && added.cols.length === 1 && added.cols[0].ids.length === 2 &&
+      added.cols[0].ids[0] === addIds[0] && added.cols[0].ids[1] === addIds[1] &&
+      addedLs?.[0]?.ids?.join(",") === addIds.join(",") && addLog.every((x) => x.dialog),
+    JSON.stringify({ addIds, added, addLog }),
+  );
+
+  const collectionsClicked = await p4Click("#wallCats [data-cat=collections]");
+  if (collId) {
+    await ev(`(() => { const s = document.getElementById("collectionSelect"); s.value = ${JSON.stringify(collId)}; s.dispatchEvent(new Event("change", { bubbles: true })); return true; })()`);
+  }
+  await p4Pause(300);
+  const filtered = await p4State();
+  check(
+    "P4 collections: the collection chip and picker filter to its ordered members",
+    collectionsClicked && filtered.cards.length === 2 && filtered.cards[0] === addIds[0] &&
+      filtered.cards[1] === addIds[1] && filtered.bar && filtered.select === collId &&
+      filtered.active === collId,
+    JSON.stringify({ filtered, addIds, collId }),
+  );
+  await shot("P4-collections");
+
+  const exported = await ev(`(async () => {
+    const proto = HTMLAnchorElement.prototype;
+    const orig = proto.click;
+    let cap = null;
+    proto.click = function () { cap = { download: this.download, href: this.href }; };
+    try { document.getElementById("collectionExport").click(); } finally { proto.click = orig; }
+    if (!cap) return { error: "no-click" };
+    const res = await fetch(cap.href);
+    return { download: cap.download, status: res.status, payload: JSON.parse(await res.text()) };
+  })()`);
+  check(
+    "P4 collections: export writes .fgcoll with the ordered template ids",
+    exported?.status === 200 && exported.download === "E2E Picks.fgcoll" &&
+      exported.payload?.format === "framegeist-collection" && exported.payload?.version === 1 &&
+      exported.payload?.name === "E2E Picks" &&
+      exported.payload?.templates?.join(",") === addIds.join(","),
+    JSON.stringify(exported),
+  );
+
+  await p4Click("#collectionRename");
+  await ev(`(() => { const i = document.getElementById("collectionName"); i.value = "E2E Picks Renamed"; i.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+  await p4Click("#collectionSave");
+  const renamed = await p4State();
+  check(
+    "P4 collections: rename updates the stored name without touching the ids",
+    renamed.cols.length === 1 && renamed.cols[0].name === "E2E Picks Renamed" &&
+      renamed.cols[0].ids.join(",") === addIds.join(",") && renamed.cards.length === 2 &&
+      renamed.select === collId,
+    JSON.stringify(renamed),
+  );
+
+  await p4Click("#collectionDelete");
+  const deleteMode = await ev(`(() => ({
+    hidden: document.getElementById("collectionNameField").classList.contains("hidden"),
+    save: document.getElementById("collectionSave").textContent,
+  }))()`);
+  await p4Click("#collectionSave");
+  const deleted = await p4State();
+  check(
+    "P4 collections: delete removes the collection and restores the library view",
+    deleteMode?.hidden === true && deleted.cols.length === 0 && !deleted.cats.includes("collections") &&
+      deleted.tabs === deleted.baseTabs + 1 && deleted.cards.length === 204 && deleted.bar === false,
+    JSON.stringify({ deleteMode, deleted }),
+  );
+
+  await p4Click(starSel);
+  const cleared = await p4State();
+  check(
+    "P4 favorites: unstarring restores the baseline tab count",
+    cleared.fav.length === 0 && !cleared.cats.includes("fav") && cleared.tabs === cleared.baseTabs &&
+      cleared.cards.length === 204,
+    JSON.stringify(cleared),
+  );
+
+  await ev(`localStorage.removeItem("fg-tpl-fav-v1"); localStorage.removeItem("fg-tpl-collections-v1"); window.__fg.reloadTemplateLibrary(); true`);
+}
 
 
 clearTimeout(WATCHDOG);

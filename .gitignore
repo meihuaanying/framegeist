@@ -33,3 +33,9 @@ __pycache__/
 
 # v1.0.0: inbox for user-provided official brand artwork (never shipped)
 brand-official-inbox/
+
+# Agent 工具状态（不属于项目源码）
+.mimosa/
+**/.mimosa/
+.audit/
+**/.audit/

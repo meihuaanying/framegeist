@@ -32,8 +32,9 @@
       "id": "game-mark",
       "asset": "@builtin/game/arknights",
       "size": {
-        "height": 0.065
+        "height": 0.022725
       },
+      "minHeight": 0.022725,
       "anchor": "top-center",
       "offset": {
         "x": 0,

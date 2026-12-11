@@ -2,15 +2,22 @@
 // layers panel, undo/redo, text style presets, crop and frame tools.
 // Loaded as a side-effect module by app.js; exposes window.__fgEditor and
 // reaches the app through window.__fg (assigned by app.js before boot).
+import { escapeHtml } from "./util.js";
+import { createThrottledWrite } from "./batch-core.js";
 const LS_TPLEDITS = "fg-tpl-edits-v1";
 const LS_UI = "fg-tpl-ui-v1";
 const MAX_HISTORY = 60;
 const COALESCE_MS = 700;
+// P2 (night7 FG-⑦): physical localStorage persist is throttled to one write
+// per window; drags flush on pointerup, and pagehide/hidden flush as a safety
+// net so at most EDIT_PERSIST_MS of edits can be lost on an abrupt close.
+const EDIT_PERSIST_MS = 200;
 
 const S = {
   img: null,
   boxes: [],
   boxFrame: null,  // v0.9.4: canvas frame the boxes are in ({w,h})
+  zones: [],       // P8: read-only layout zones ({id,kind,x,y,w,h}) in boxFrame pixels
   selected: new Set(),
   cropMode: false,
   cropAspect: "free",
@@ -57,10 +64,30 @@ function uiOf(id) {
   if (u.exifPreview === undefined) u.exifPreview = null;
   return u;
 }
+// P2 (night7 FG-⑦): every pointermove used to hit localStorage twice (one
+// getItem via baseTemplate, one setItem via saveEdits) at 60-120 Hz — 60-120
+// synchronous writes/s. The store now lives in memory; the physical write is
+// a trailing 200ms throttle flushed at drag end / page hide, so a drag
+// gesture writes once instead of ~120 times.
+const persistEdits = createThrottledWrite(
+  (store) => localStorage.setItem(LS_TPLEDITS, JSON.stringify(store)),
+  EDIT_PERSIST_MS,
+);
+let editStoreCache = null;
 function loadEdits() {
-  try { return JSON.parse(localStorage.getItem(LS_TPLEDITS) ?? "{}"); } catch { return {}; }
+  if (editStoreCache) return editStoreCache;
+  try { editStoreCache = JSON.parse(localStorage.getItem(LS_TPLEDITS) ?? "{}"); }
+  catch { editStoreCache = {}; }
+  return editStoreCache;
 }
-function saveEdits(store) { localStorage.setItem(LS_TPLEDITS, JSON.stringify(store)); }
+function saveEdits(store) {
+  editStoreCache = store;
+  persistEdits(store);
+}
+/// Force the pending persist to disk now (drag end, page hide, beforeunload).
+function flushEdits() { persistEdits.flush(); }
+window.addEventListener("pagehide", flushEdits);
+document.addEventListener("visibilitychange", () => { if (document.hidden) flushEdits(); });
 
 /** Base template JSON for the current template: local edits or original. */
 function baseTemplate() {
@@ -77,7 +104,10 @@ function edit(mutator, { history = true, silent = false } = {}) {
   const id = fg()?.state?.templateId;
   const tpl = baseTemplate();
   if (!id || !tpl) return;
-  const before = JSON.stringify(tpl);
+  // FG-⑦: the "before" snapshot only matters when seeding a fresh history
+  // stack; computing it on every pointermove was a third full-template
+  // stringify per drag event.
+  const before = S.history[id] ? null : JSON.stringify(tpl);
   mutator(tpl);
   const json = JSON.stringify(tpl);
   const store = loadEdits();
@@ -398,9 +428,6 @@ function syncLayerButtons() {
     if (b) b.disabled = boxable < 2;
   }
 }
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-}
 function toggleHidden(id) {
   const u = uiOf(fg().state.templateId);
   u.hidden = u.hidden.includes(id) ? u.hidden.filter((x) => x !== id) : [...u.hidden, id];
@@ -445,7 +472,7 @@ function boxesById() {
 }
 async function refreshBoxes() {
   const st = fg()?.state;
-  if (!st?.engine || !st.photos.length || st.mode !== "frame") { S.boxes = []; S.boxFrame = null; return; }
+  if (!st?.engine || !st.photos.length || st.mode !== "frame") { S.boxes = []; S.boxFrame = null; S.zones = []; return; }
   try {
     // v0.9.4: boxes must be computed for the frame the editor is displaying
     // (preview cap or export max edge) — one call returns frame + boxes.
@@ -457,9 +484,13 @@ async function refreshBoxes() {
     ));
     S.boxes = Array.isArray(res?.boxes) ? res.boxes : [];
     S.boxFrame = Array.isArray(res?.frame) ? { w: res.frame[0], h: res.frame[1] } : null;
+    // P8: the engine reports read-only zones for the same frame the boxes are
+    // in; the compare overlay uses the photo zone instead of guessing padding.
+    S.zones = Array.isArray(res?.zones) ? res.zones : [];
   } catch {
     S.boxes = [];
     S.boxFrame = null;
+    S.zones = [];
   }
 }
 
@@ -549,10 +580,142 @@ function canvasToLocal(b, r) {
     h: (b.h / r.nh) * r.height,
   };
 }
+
+/* P6: layout guides. The geometry is read-only and comes straight from the
+   engine's zones/boxes; this layer only projects those rectangles onto the
+   stage with the same canvasToLocal mapping the selection overlay uses. */
+const LAYOUT_EPS = 0.5;
+const LAYOUT_OVERLAP_MIN = 0.5;
+let layoutGuidesOn = false;
+
+/** Pure warning test for the engine-provided info-block box.
+ *  `info` may be the box itself or the full boxes array. No DOM access. */
+function layoutWarnings(info, zones, frame) {
+  const box = Array.isArray(info) ? info.find((b) => b && b.id === "info-block") : info;
+  if (!box || !frame || !(frame.w > 0) || !(frame.h > 0)) return [];
+  const x = Number(box.x) || 0;
+  const y = Number(box.y) || 0;
+  const w = Math.max(0, Number(box.w) || 0);
+  const h = Math.max(0, Number(box.h) || 0);
+  const out = [];
+  const outside = x < -LAYOUT_EPS || y < -LAYOUT_EPS ||
+    x + w > frame.w + LAYOUT_EPS || y + h > frame.h + LAYOUT_EPS;
+  if (outside) {
+    out.push({ code: "info-block-outside", box: { x, y, w, h }, frame: { w: frame.w, h: frame.h } });
+  }
+  const photo = (zones ?? []).find((z) => z && (z.id === "photo" || z.kind === "photo"));
+  if (photo) {
+    const ix = Math.max(0, Math.min(x + w, photo.x + photo.w) - Math.max(x, photo.x));
+    const iy = Math.max(0, Math.min(y + h, photo.y + photo.h) - Math.max(y, photo.y));
+    if (ix * iy > LAYOUT_OVERLAP_MIN) {
+      out.push({ code: "info-block-overlap", box: { x, y, w, h }, zone: { ...photo }, overlapPx: ix * iy });
+    }
+  }
+  return out;
+}
+
+function ensureLayoutGuides() {
+  const wrap = document.getElementById("canvasWrap");
+  if (!wrap) return null;
+  let g = wrap.querySelector(":scope > .layout-guides");
+  if (!g) {
+    g = document.createElement("div");
+    g.className = "layout-guides hidden";
+    g.setAttribute("aria-hidden", "true");
+    wrap.appendChild(g);
+  }
+  return g;
+}
+
+function openInfoBlockPanel() {
+  try { fg()?.setSideTab?.("photo"); } catch { /* app not ready */ }
+  const card = document.getElementById("exifEditCard");
+  if (!card) return;
+  card.open = true;
+  try { card.scrollIntoView({ block: "nearest", behavior: "smooth" }); } catch { /* older engines */ }
+  const first = card.querySelector("#lineEditor input, #lineEditor textarea, #lineEditor select");
+  try { first?.focus?.({ preventScroll: true }); } catch { /* keep focus where it is */ }
+}
+
+function drawLayoutGuides(r) {
+  const g = ensureLayoutGuides();
+  if (!g) return;
+  g.innerHTML = "";
+  if (!layoutGuidesOn) { g.classList.add("hidden"); g.setAttribute("aria-hidden", "true"); return; }
+  const st = fg()?.state;
+  if (st?.view !== "editor" || st?.mode !== "frame" || !S.zones.length || !stageMatchesFrame() || !r) {
+    g.classList.add("hidden");
+    g.setAttribute("aria-hidden", "true");
+    return;
+  }
+  for (const z of S.zones) {
+    const c = canvasToLocal(z, r);
+    const el = document.createElement("div");
+    el.className = "layout-zone " + (z.kind === "photo" ? "photo" : "whitespace");
+    el.dataset.zoneId = z.id;
+    el.dataset.zoneKind = z.kind;
+    el.style.left = `${c.x}px`;
+    el.style.top = `${c.y}px`;
+    el.style.width = `${c.w}px`;
+    el.style.height = `${c.h}px`;
+    g.appendChild(el);
+  }
+  const info = S.boxes.find((b) => b && b.id === "info-block");
+  if (info) {
+    const c = canvasToLocal(info, r);
+    const el = document.createElement("div");
+    el.className = "layout-info-block";
+    el.dataset.boxId = "info-block";
+    el.style.left = `${c.x}px`;
+    el.style.top = `${c.y}px`;
+    el.style.width = `${c.w}px`;
+    el.style.height = `${c.h}px`;
+    g.appendChild(el);
+  }
+  const warnings = layoutWarnings(info, S.zones, S.boxFrame);
+  if (warnings.length) {
+    const badge = document.createElement("button");
+    badge.type = "button";
+    badge.id = "layoutWarn";
+    badge.className = "layout-warn";
+    badge.dataset.warnCodes = warnings.map((w) => w.code).join(" ");
+    badge.title = t("layout.warn");
+    badge.setAttribute("aria-label", t("layout.warn"));
+    badge.textContent = "⚠";
+    badge.style.left = `${r.left + 10}px`;
+    badge.style.top = `${r.top + 10}px`;
+    badge.addEventListener("click", openInfoBlockPanel);
+    g.appendChild(badge);
+  }
+  g.classList.remove("hidden");
+  g.setAttribute("aria-hidden", "false");
+}
+
+/** App-facing toggle: default off, session-only (never persisted). */
+function setLayoutGuides(on) {
+  layoutGuidesOn = !!on;
+  const g = ensureLayoutGuides();
+  if (g) {
+    g.innerHTML = "";
+    g.classList.toggle("hidden", !layoutGuidesOn);
+    g.setAttribute("aria-hidden", String(!layoutGuidesOn));
+  }
+  drawOverlay();
+  return layoutGuidesOn;
+}
+
 function drawOverlay() {
   const ov = ensureOverlay();
   if (!ov) return;
   ov.innerHTML = "";
+  // P6: guides are hidden by default and repainted only at the end of this
+  // function, so every early return below also leaves them cleared.
+  const guides = ensureLayoutGuides();
+  if (guides) {
+    guides.innerHTML = "";
+    guides.classList.add("hidden");
+    guides.setAttribute("aria-hidden", "true");
+  }
   const st = fg()?.state;
   // v0.9.4: the manual locate button is enabled only when there is a selection.
   const locate = document.getElementById("locateSel");
@@ -598,6 +761,7 @@ function drawOverlay() {
     }
   }
   if (S.cropMode) drawCropRect(ov, 0, 0, r.width, r.height);
+  drawLayoutGuides(r);
 }
 function addHandles(ov, box, c) {
   const hit = findLayer(box.id);
@@ -817,6 +981,9 @@ function endDrag() {
   S.drag = null;
   if (drag?.kind) {
     commitNow();
+    // FG-⑦: the drag applied N throttled in-memory edits; persist the final
+    // state once, here, instead of N physical writes during pointermove.
+    flushEdits();
     // v0.9.4: dragging never re-pans the stage (no zoom/pan side effects).
   }
 }
@@ -2574,6 +2741,17 @@ window.__fgEditor = {
   // v0.9.4: geometry/selection probes + the manual locate fallback.
   boxes: () => S.boxes,
   boxFrame: () => (S.boxFrame ? { ...S.boxFrame } : null),
+  // P8: read-only frame zones. photoZone() is the photo rectangle in frame
+  // pixels; null while no frame layout is available (e.g. free collage).
+  zones: () => S.zones.map((z) => ({ ...z })),
+  // P6: read-only layout guides + pure warning test (no DOM dependency).
+  setLayoutGuides,
+  layoutGuidesOn: () => layoutGuidesOn,
+  layoutWarnings: (info, zones, frame) => layoutWarnings(info, zones, frame),
+  photoZone: () => {
+    const z = S.zones.find((it) => it && it.id === "photo");
+    return z ? { ...z } : null;
+  },
   stageMatchesFrame: () => stageMatchesFrame(),
   selection: () => [...S.selected],
   /// v0.9.4 E2E: boxes under a client point (same hitTest the stage uses).

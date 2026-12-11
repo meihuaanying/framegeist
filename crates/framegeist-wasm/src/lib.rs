@@ -168,7 +168,9 @@ impl Engine {
     /// snapping guides). Photo bytes may be empty when `rgba` is provided.
     /// v0.9.4: `max_edge` must match the frame the editor is displaying
     /// (preview cap or export max edge) so boxes land on the rendered pixels.
-    /// Returns `{"frame":[w,h],"boxes":[...]}`.
+    /// Returns `{"frame":[w,h],"boxes":[...],"zones":[...]}`; zones are
+    /// read-only photo/whitespace rectangles in frame pixels (the renderer
+    /// never consumes them).
     #[allow(clippy::too_many_arguments)]
     pub fn layer_boxes(
         &self,
@@ -352,5 +354,62 @@ fn parse_format(format: &str) -> Result<core::OutputFormat, JsError> {
         other => Err(JsError::new(&format!(
             r#"{{"code":"encode","message":"unsupported format {other:?}"}}"#
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Host-side pure-logic tests: they exercise wasm-crate code that never
+    // touches `JsValue`, so they run on the host target too -- no browser, no
+    // JS interop. Error paths that construct `JsError` panic on non-wasm
+    // targets, so those are cfg-gated to wasm32 below.
+
+    #[test]
+    fn parse_format_maps_supported_formats() {
+        assert_eq!(parse_format("jpeg").unwrap(), core::OutputFormat::Jpeg);
+        assert_eq!(parse_format("jpg").unwrap(), core::OutputFormat::Jpeg);
+        assert_eq!(parse_format("png").unwrap(), core::OutputFormat::Png);
+        assert_eq!(parse_format("avif").unwrap(), core::OutputFormat::Avif);
+        assert_eq!(parse_format("webp").unwrap(), core::OutputFormat::Webp);
+    }
+
+    #[test]
+    fn engine_asset_registry_roundtrip() {
+        // Construct directly (same-crate private fields): an engine with an
+        // empty font book, like the JS side booting with no fonts registered.
+        let mut engine = Engine {
+            fonts: core::text::FontBook::from_bytes(Vec::new()).expect("empty font book"),
+            model_map: None,
+            assets: std::collections::HashMap::new(),
+        };
+        assert!(engine.font_families().is_empty());
+        engine.register_asset("@builtin/brand/demo", b"FAKE-PNG");
+        engine.register_asset("@user/logo", b"second");
+        assert_eq!(
+            engine.assets.get("@builtin/brand/demo").map(Vec::as_slice),
+            Some(b"FAKE-PNG".as_slice())
+        );
+        assert_eq!(engine.assets.len(), 2);
+        engine.clear_assets();
+        assert!(engine.assets.is_empty());
+    }
+
+    // Error paths construct `JsError` (a `JsValue` underneath), which panics
+    // on non-wasm targets; they only compile for the wasm32 target. Running
+    // them needs a wasm test runner (wasm-bindgen-test + browser), out of
+    // scope for the host-side suite.
+    #[cfg(target_arch = "wasm32")]
+    #[test]
+    fn parse_format_rejects_unknown_with_encode_code() {
+        // Note: `JsError` does not implement `Display` on wasm32 (it does on
+        // the host stub), so the stable `"code":"encode"` text cannot be
+        // asserted here without a running JS interop; rejection is the
+        // assertion point. This test exists to keep the error path compiling
+        // for the wasm32 test target.
+        for bad in ["gif", "JPEG", ""] {
+            assert!(parse_format(bad).is_err(), "{bad:?} must be rejected");
+        }
     }
 }

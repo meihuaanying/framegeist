@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 /// Extensions the app is allowed to write. Anything else (`.html`, `.exe`,
 /// `.hta`, a bare `.bat`) turns "export a photo" into "drop a payload".
-const ALLOWED_EXTS: [&str; 3] = ["jpg", "jpeg", "png"];
+const ALLOWED_EXTS: [&str; 6] = ["jpg", "jpeg", "png", "avif", "webp", "fgt"];
 
 /// v1.5.0 audit: `save_to_downloads` joined a caller-supplied name onto
 /// `Downloads` and wrote there. The name reached us from the web layer, whose
@@ -74,6 +74,31 @@ fn contained_join(dir: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(candidate)
 }
 
+/// Like `contained_join`, but never returns a path that already exists:
+/// appends `-2` .. `-99` to the stem, mirroring the web side's `uniqueName`.
+fn unique_download_path(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let path = contained_join(dir, name)?;
+    if !path.exists() {
+        return Ok(path);
+    }
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("export");
+    let ext = Path::new(name).extension().and_then(|e| e.to_str());
+    for n in 2u32..=99 {
+        let candidate = match ext {
+            Some(e) => format!("{stem}-{n}.{e}"),
+            None => format!("{stem}-{n}"),
+        };
+        let c = contained_join(dir, &candidate)?;
+        if !c.exists() {
+            return Ok(c);
+        }
+    }
+    Err(format!("export filename already exists: {name:?}"))
+}
+
 /// v1.5.0 audit: the path comes back from the native save dialog, which the user
 /// controls but a compromised front end could also steer. Require an absolute
 /// path with an image extension so a write cannot be redirected at a script.
@@ -110,7 +135,7 @@ fn save_to_downloads(filename: String, b64: String) -> Result<String, String> {
     let home = std::env::var("USERPROFILE").map_err(|e| e.to_string())?;
     let dir = std::path::PathBuf::from(home).join("Downloads");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = contained_join(&dir, &filename)?;
+    let path = unique_download_path(&dir, &filename)?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64)
         .map_err(|e| e.to_string())?;
@@ -184,6 +209,10 @@ mod tests {
             validate_export_path(&tmp.join("out.jpg").display().to_string()).is_ok(),
             "an absolute .jpg path is what the save dialog hands us"
         );
+        assert!(validate_export_path(&tmp.join("out.avif").display().to_string()).is_ok());
+        assert!(validate_export_path(&tmp.join("out.webp").display().to_string()).is_ok());
+        assert!(validate_export_path(&tmp.join("out.fgt").display().to_string()).is_ok());
+        assert!(validate_export_path(&tmp.join("out.html").display().to_string()).is_err());
     }
 
     #[test]
@@ -195,5 +224,48 @@ mod tests {
         assert!(contained_join(&dir, "../evil.jpg").is_err());
         assert!(contained_join(&dir, "..\\evil.jpg").is_err());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn download_names_never_overwrite() {
+        let base = std::env::temp_dir().join(format!("fg-uniq-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a.jpg"), b"x").unwrap();
+        let second = unique_download_path(&base, "a.jpg").unwrap();
+        assert_eq!(second.file_name(), Some(std::ffi::OsStr::new("a-2.jpg")));
+        std::fs::write(base.join("a-2.jpg"), b"x").unwrap();
+        let third = unique_download_path(&base, "a.jpg").unwrap();
+        assert_eq!(third.file_name(), Some(std::ffi::OsStr::new("a-3.jpg")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extension_allowed_gates_export_types() {
+        // Case-insensitive on the extension, exact on the allow-list itself.
+        assert!(extension_allowed(Path::new("out.JPG")));
+        assert!(extension_allowed(Path::new("out.fgt")));
+        assert!(!extension_allowed(Path::new("out.gif")));
+        assert!(!extension_allowed(Path::new("out.pdf")));
+        assert!(!extension_allowed(Path::new("noext")));
+        // A leading dot is part of the stem, not an extension: `.gitignore`
+        // has none and must not pass.
+        assert!(!extension_allowed(Path::new(".gitignore")));
+    }
+
+    #[test]
+    fn filename_length_boundary_is_180_bytes() {
+        let ok = format!("{}.jpg", "a".repeat(176)); // 176 + 4 = exactly 180
+        assert_eq!(ok.len(), 180);
+        assert!(validate_export_filename(&ok).is_ok());
+        let too_long = format!("{}.jpg", "a".repeat(177)); // 181
+        assert!(validate_export_filename(&too_long).is_err());
+    }
+
+    #[test]
+    fn filename_rejects_control_chars_double_dots_and_trailing_space() {
+        assert!(validate_export_filename("evil\u{1b}.jpg").is_err());
+        assert!(validate_export_filename("a..b.jpg").is_err());
+        assert!(validate_export_filename("photo.fgt ").is_err());
+        assert!(validate_export_filename("photo.fgt").is_ok());
     }
 }

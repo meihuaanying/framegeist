@@ -50,8 +50,9 @@
       },
       "asset": "@builtin/series/{exif.lens_series}",
       "size": {
-        "height": 0.078
+        "height": 0.024223
       },
+      "minHeight": 0.024223,
       "tint": "auto"
     },
     {

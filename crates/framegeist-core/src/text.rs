@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use ab_glyph::FontArc;
@@ -61,8 +62,24 @@ fn os2_weight(bytes: &[u8]) -> u16 {
     400
 }
 
+/// FG-② test/observability hook: number of cold `FontBook` constructions
+/// (disk `load` or in-memory `from_bytes`) since process start. A batch run
+/// must count exactly one (fonts hoisted out of the per-photo loop).
+static FONT_BOOK_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Cold `FontBook` constructions so far.
+pub fn font_build_count() -> usize {
+    FONT_BOOK_BUILDS.load(Ordering::Relaxed)
+}
+
+/// Reset [`font_build_count`] to zero (test hook).
+pub fn reset_font_build_count() {
+    FONT_BOOK_BUILDS.store(0, Ordering::Relaxed);
+}
+
 impl FontBook {
     pub fn load(dir: &Path) -> Result<FontBook> {
+        FONT_BOOK_BUILDS.fetch_add(1, Ordering::Relaxed);
         let mut fonts: HashMap<String, Vec<FontEntry>> = HashMap::new();
         if dir.is_dir() {
             for entry in std::fs::read_dir(dir)? {
@@ -84,7 +101,13 @@ impl FontBook {
                 Self::insert_entry(&mut fonts, &stem, bytes)?;
             }
         }
-        let fallback = fonts.keys().next().cloned();
+        // night9 quad-parity: the fallback family MUST be a deterministic
+        // choice. `keys().next()` iterates the HashMap in per-process random
+        // order, so two runs of the same render could fall back to different
+        // fonts (observed live: `art-vermilion-seal` produced three different
+        // file hashes in three CLI processes). Sorted-first = same rule every
+        // process and every shell (CLI/WASM/desktop) agrees on.
+        let fallback = fonts.keys().min().cloned();
         Ok(FontBook {
             fonts,
             fallback,
@@ -95,11 +118,13 @@ impl FontBook {
     /// Register fonts from in-memory bytes (used by WASM/Android/HarmonyOS
     /// shells that have no filesystem font directory).
     pub fn from_bytes(entries: Vec<(String, Vec<u8>)>) -> Result<FontBook> {
+        FONT_BOOK_BUILDS.fetch_add(1, Ordering::Relaxed);
         let mut fonts: HashMap<String, Vec<FontEntry>> = HashMap::new();
         for (family, bytes) in entries {
             Self::insert_entry(&mut fonts, &family, bytes)?;
         }
-        let fallback = fonts.keys().next().cloned();
+        // See from_dir: deterministic fallback pick (HashMap order is random).
+        let fallback = fonts.keys().min().cloned();
         Ok(FontBook {
             fonts,
             fallback,
@@ -137,7 +162,8 @@ impl FontBook {
         Self::insert_entry(&mut self.fonts, family, bytes)?;
         self.db = Default::default();
         if self.fallback.is_none() {
-            self.fallback = self.fonts.keys().next().cloned();
+            // Deterministic pick (see from_dir); HashMap order is random.
+            self.fallback = self.fonts.keys().min().cloned();
         }
         Ok(())
     }
@@ -202,10 +228,15 @@ impl FontBook {
             return db.clone();
         }
         let mut db = fontdb::Database::new();
-        for list in self.fonts.values() {
-            for entry in list {
-                db.load_font_data(entry.bytes.as_ref().clone());
-            }
+        // night9 quad-parity: insert faces in the SAME stable order every
+        // process sees. `self.fonts.values()` iterates the HashMap in
+        // per-process random order, which leaked into cosmic-text's face
+        // selection/fallback chain and made shaping output differ between
+        // processes (three CLI runs of one template -> three hashes) and
+        // between the native and WASM shells. `iter_entries()` is the sorted,
+        // weight-stable order the rest of the module already standardises on.
+        for (_key, bytes) in self.iter_entries() {
+            db.load_font_data(bytes.to_vec());
         }
         let db = Arc::new(db);
         *guard = Some(db.clone());

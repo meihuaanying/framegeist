@@ -7,6 +7,7 @@
 //! CLI/WASM/desktop pixel-identical by construction.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use cosmic_text::{
@@ -68,8 +69,36 @@ pub struct Shaper {
     first_family: Option<String>,
 }
 
+// FG-②: hand-written Debug (FontSystem/SwashCache have no Debug impl); the
+// mapped families are what callers actually need to see. `RenderOptions`
+// derives Debug, so the shared-shaper field needs this to compile.
+impl std::fmt::Debug for Shaper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shaper")
+            .field("key_to_family", &self.key_to_family)
+            .field("first_family", &self.first_family)
+            .finish()
+    }
+}
+
+/// FG-② test/observability hook: number of cold `Shaper` builds since
+/// process start. A batch run must count exactly one (shaper shared through
+/// `RenderOptions::shaper`).
+static SHAPER_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Cold `Shaper` builds so far.
+pub fn shaper_build_count() -> usize {
+    SHAPER_BUILDS.load(Ordering::Relaxed)
+}
+
+/// Reset [`shaper_build_count`] to zero (test hook).
+pub fn reset_shaper_build_count() {
+    SHAPER_BUILDS.store(0, Ordering::Relaxed);
+}
+
 impl Shaper {
     pub fn new(book: &FontBook) -> Shaper {
+        SHAPER_BUILDS.fetch_add(1, Ordering::Relaxed);
         let db = (*book.database()).clone();
         // Map FrameGeist family keys to the real family names fontdb parsed.
         let mut key_to_family = HashMap::new();

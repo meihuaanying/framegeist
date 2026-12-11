@@ -78,7 +78,7 @@
         "role": "detail"
       },
       {
-        "expr": "'PORTFOLIO 2026'",
+        "expr": "date('LOCAL', exif.datetime)",
         "fallback": null,
         "role": "detail"
       }

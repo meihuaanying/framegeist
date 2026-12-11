@@ -1,12 +1,5 @@
 # FrameGeist（框灵）
 
-<!-- audit-note 2026-11-06 -->
-本仓库采用 MIT 许可，见 [LICENSE](LICENSE)；`docs/licenses/fonts/` 下的字体仍按各自的授权文件执行。
-
-下面「功能亮点」写于 v1.0.0，最新发布版本是 v1.5.0，之后新增的能力以 Releases 页面为准。仓库里有约 2,758 个模板、预览图与字体文件，体积约 852 MB，没有启用 Git LFS，克隆会慢一些。
-
-最后推送：2026-10-12。
-
 免费开源的本地照片边框/水印/拼图工具：一个 Rust 引擎（`framegeist-core`）驱动 CLI / Web / Windows 桌面端，
 同一模板四端像素级一致，**照片与元数据不出本机**（零上传、零账号）。
 
@@ -19,7 +12,7 @@
   批量导出命名模板（`{name}`/`{tplName}`/`{size}` 等 token + 冲突策略）。
 - **徽标核对**（v1.0.0）：57 项品牌 / 系列 / 游戏徽标逐一对官方样式核对（颜色口径维持 Simple Icons；
   官方标识经授权使用；浅底黄色徽标自动回退黑白变体保证可读性）。
-- **192 套原创模板 / 25 分类**，按 DESIGN-LANGUAGE v3 排版：瑞士 / 编辑杂志 / 日系 / 潮牌 / 器材说明书五种风格体系。
+- **204 套原创模板 / 25 分类**，按 DESIGN-LANGUAGE v3 排版：瑞士 / 编辑杂志 / 日系 / 潮牌 / 器材说明书五种风格体系。
 - **彩色品牌徽标**（v0.9.0）：Simple Icons 官方 hex 经阈值规则判定（15 彩色 / 4 单色），主变体直接上官方色；
   局部背景对比不足 3:1（WCAG 1.4.11）自动回退黑白变体，仍不足加描边/底板；`tint:"color"` 可强制官方彩色，
   暗色主题缩略图与模板墙标记同步彩色。
@@ -53,6 +46,45 @@ cargo tauri build --bundles nsis                 # Windows 桌面安装包（在
 ```
 
 工具链：Rust stable、Node 20+、Python 3 + fontTools（字体管线）。详细安装见 `docs/INSTALLATION.md`。
+
+## 配置优先级
+
+全局设置（`assets_dir` / `keep_gps` / `legacy_text_renderer`）按 **CLI 参数 > 环境变量 > 配置文件 > 内置默认** 四层解析，
+单一入口 `framegeist_core::config::Config::load`；环境变量前缀 `FRAMEGEIST_`，配置文件 `framegeist.json`（可用 `FRAMEGEIST_CONFIG` 改路径）。
+非法值回落与未知键告警策略见 `docs/CONFIG-PRECEDENCE.md`。
+
+| 优先级 | 层 | `assets_dir` | 布尔开关（`keep_gps` / `legacy_text_renderer`） |
+|---|---|---|---|
+| 1 | CLI | `--assets-dir <dir>` | `--keep-gps` / `--legacy-text-renderer`（不传=未设置） |
+| 2 | 环境变量 | `FRAMEGEIST_ASSETS_DIR` | `FRAMEGEIST_KEEP_GPS` / `FRAMEGEIST_LEGACY_TEXT_RENDERER` |
+| 3 | 配置文件 | `"assets_dir"` | `"keep_gps"` / `"legacy_text_renderer"` |
+| 4 | 默认 | `templates/assets` | `false` |
+
+## CLI 批量导出（batch-export）
+
+Web 端「批量导出命名模板」的 CLI 对应物：一次跨 **模板 × 照片 × 尺寸** 导出，带命名 token 与显式冲突策略。
+
+```bash
+cargo run -p framegeist-cli -- batch-export photos/ \
+  --templates classic-a,film-b --sizes orig,2k \
+  --naming "{name}_{tpl}_{size}" --conflict skip \
+  --output out/ --report out/report.csv
+```
+
+- **命名 token**（与 Web 批量导出命名同语义）：`{name}` 照片名去扩展名 · `{tpl}` 模板 id · `{tplName}` 模板显示名 ·
+  `{date}` UTC 日期 `YYYYMMDD` · `{seq}` 当前模板轮内照片序号（01 起） · `{size}` 尺寸标签（`orig`/`2K`/`4K`/`6K`/`<n>px`） ·
+  `{fmt}` 扩展名（`jpg`/`png`/`avif`/`webp`，已显式以 `.{fmt}` 结尾时不再重复追加）。未知 token 原样保留。
+- **文件名消毒**：`\/:*?"<>|` 与控制符折叠为 `-`，Windows 保留设备名（CON/NUL/COM1-9/LPT1-9 等）加 `_` 前缀，
+  去尾部点/空格，超 180 字符截断；扩展名由命令自动追加。
+- **冲突策略**（`--conflict`，默认 `skip`）：`skip` 永不碰已存在文件——逐条 stderr `skip existing` + 汇总行 `skipped=N`
+  + 报告行 `status=skipped`，**不是失败、退出码仍为 0**；`sequence` 生成 `名字-2.ext`、`名字-3.ext`…（同 Web「序号」策略，
+  原文件不动）；`overwrite` 显式覆盖（只有明确指定才会发生）。没有任何静默覆盖或静默跳过。
+- **尺寸语义**：`2K/4K/6K/<n>px` 限制的是**照片解码长边**，画布（含留白/边框）随后合成，可略超该值——与 Web 导出预设
+  同一引擎语义；`orig` 全分辨率。
+- **退出码**：任一行渲染失败 → 退出码非 0 并逐条列出；仅有 skip/renamed 不影响退出码 0。
+- **续跑**：失败后原样重跑同一命令即续跑——`skip` 策略下已成功的输出全部跳过，只有上次失败的行会重试。
+- **`--report` CSV 列**：`photo,template,template_name,size,output,status,width,height,bytes,sha256,reason`（RFC 4180 引号转义）。
+- `--templates all` 展开模板目录下全部模板（按 id 排序）。
 
 ## 文档
 

@@ -1,5 +1,17 @@
 import init, { Engine } from "./pkg/framegeist_wasm.js";
+import { IMPORT_LIMITS, validateImport, runBatch } from "./batch-core.js";
+import {
+  BRAND_KITS_KEY, MAX_BRAND_KITS,
+  migrateKits, migrateSettings, normalizeKit, kitAsset, kitLogoStoreKey,
+  chooseBrandKit, resolveBrandSlot, applyBrandKit, describeKit,
+} from "./brand-kit.js";
+import {
+  COLLECTION_MAX_BYTES,
+  buildCollectionPayload, parseCollectionText,
+} from "./collection-file.js";
 import { initI18n, setLang, t, currentLang, localizeEngineError, applyI18n } from "./i18n.js";
+import { escapeHtml, exportMultiFlow } from "./util.js";
+import { fetchJsonWithDeadline, FETCH_DEADLINE_MS } from "./net.js";
 import "./editor.js";
 // v1.5.0: the version literal lives in one place (see web/version.js) because
 // the service worker's cache bucket is named after the same string.
@@ -36,6 +48,8 @@ const state = {
   customAssets: {},        // "@user/logo" / "@user/background" -> Uint8Array
   usedNames: new Set(),
   wmSpacing: 0,            // watermark panel letter-spacing delta (editor edit model)
+  brandKits: [],           // P5: fg-brand-kits-v1, metadata only (logo bytes in IDB)
+  brandKitLogos: new Set(),// kit ids whose logo bytes are registered with the engine
 };
 
 const LS = {
@@ -43,9 +57,13 @@ const LS = {
   settings: "fg-settings-v1", lineEdits: "fg-line-edits-v1",
   picker: "fg-picker-mode", userTpl: "fg-user-templates-v1",
   recent: "fg-recent-v1",
+  // P4: templates are referenced by id; collection entries never copy JSON.
+  favTpl: "fg-tpl-fav-v1", collections: "fg-tpl-collections-v1",
+  // P5: brand kit metadata. Logo bytes stay in IndexedDB (no localStorage).
+  brandKits: BRAND_KITS_KEY,
 };
 
-  const settings = loadJson(LS.settings, {
+  const settings = migrateSettings(loadJson(LS.settings, {
   aspect: "original", background: "default", bgColor: "#FFFFFF",
   flipH: false, flipV: false, showLogo: true, exportSize: "0",
   // v0.6.0 Q10: export container (jpeg | png | avif | webp).
@@ -54,7 +72,9 @@ const LS = {
   defaultFontSize: 1, defaultUseColor: false, defaultTextColor: "#111111",
   saveMode: "dialog", keepGps: false, channel: "stable", keepMetadata: true,
   margin: 0,
-});
+  // P5: which brand kit is applied (session scope; export presets can pin it).
+  activeBrandKit: "",
+}));
 
 function loadJson(key, fallback) {
   try { return { ...fallback, ...(JSON.parse(localStorage.getItem(key)) ?? {}) }; }
@@ -99,6 +119,211 @@ async function idbDelete(store, key) {
     tx.objectStore(store).delete(key);
     tx.oncomplete = resolve;
   });
+}
+
+/* ------------------------------------------------------------- brand kits */
+/* P5: metadata lives in localStorage (`fg-brand-kits-v1`); logo bytes live in
+   IndexedDB under `brandkit:<id>` so a 2 MB PNG never bloats localStorage.
+   The engine only ever sees an ordinary template JSON: logo layers point at
+   `@user/brand-kit/<id>` and the watermark becomes a normal text layer. */
+
+function loadBrandKits() {
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem(LS.brandKits) ?? "null"); } catch { raw = null; }
+  state.brandKits = migrateKits(raw);
+  const serialized = JSON.stringify(state.brandKits);
+  // Migration contract: write the normalized shape back once, so every later
+  // boot reads one stable version.
+  if (localStorage.getItem(LS.brandKits) !== serialized) localStorage.setItem(LS.brandKits, serialized);
+  return state.brandKits;
+}
+function saveBrandKits() {
+  state.brandKits = state.brandKits.map((k) => normalizeKit(k));
+  localStorage.setItem(LS.brandKits, JSON.stringify(state.brandKits));
+  renderBrandKitSettings();
+}
+function persistBrandKits() {
+  state.brandKits = state.brandKits.map((k) => normalizeKit(k));
+  localStorage.setItem(LS.brandKits, JSON.stringify(state.brandKits));
+}
+function activeBrandKit() {
+  return state.brandKits.find((k) => k.id === settings.activeBrandKit) ?? null;
+}
+/** Active kit, else the template's own reference (P5 template scope). */
+function kitForTemplate(templateId) {
+  const active = activeBrandKit();
+  if (active) return active;
+  const template = templateId ? state.templateCache.get(templateId) : null;
+  return chooseBrandKit({ activeKit: null, template, kits: state.brandKits });
+}
+/** Kit text defaults are a *fallback* layer: saved per-template tweaks win. */
+function brandKitTextDefaults(templateId) {
+  const d = kitForTemplate(templateId)?.textDefaults;
+  if (!d) return null;
+  const hasColor = !!(d.useColor && d.textColor);
+  if (!d.fontFamily && !hasColor) return null;
+  return d;
+}
+async function registerBrandKitLogo(kit) {
+  if (!kit?.id) return false;
+  try {
+    const buf = await idbGet("assets", kitLogoStoreKey(kit.id));
+    if (!buf) return false;
+    const bytes = new Uint8Array(buf);
+    state.engine?.register_asset(kitAsset(kit.id), bytes);
+    state.customAssets[kitAsset(kit.id)] = bytes;
+    state.brandKitLogos.add(kit.id);
+    return true;
+  } catch { return false; }
+}
+async function ensureBrandKitAssets() {
+  const jobs = state.brandKits
+    .filter((k) => k.logo && !state.brandKitLogos.has(k.id))
+    .map((k) => registerBrandKitLogo(k));
+  if (jobs.length) await Promise.all(jobs);
+}
+function effectiveBrandKit(template) {
+  return chooseBrandKit({ activeKit: activeBrandKit(), template, kits: state.brandKits });
+}
+/** Resolve + write kit slots into a template clone (always strips brandKit). */
+function brandKitTemplate(template) {
+  const kit = effectiveBrandKit(template);
+  return applyBrandKit(template, resolveBrandSlot({ kit, template, settings }));
+}
+let brandKitRenderTimer = 0;
+function scheduleBrandKitRender() {
+  clearTimeout(brandKitRenderTimer);
+  brandKitRenderTimer = setTimeout(() => renderNow(), 220);
+}
+function updateBrandKit(patch, { rerender = true } = {}) {
+  const kit = activeBrandKit();
+  if (!kit) return;
+  // Clearing the name must not silently turn into "Kit 1"; keep the old name.
+  if (patch?.name !== undefined && !String(patch.name).trim()) {
+    if (rerender) renderBrandKitSettings();
+    return;
+  }
+  const next = { ...kit, ...patch };
+  if (patch?.watermark) next.watermark = { ...kit.watermark, ...patch.watermark };
+  if (patch?.textDefaults) next.textDefaults = { ...kit.textDefaults, ...patch.textDefaults };
+  Object.assign(kit, normalizeKit(next));
+  if (rerender) saveBrandKits();
+  else persistBrandKits();
+  scheduleBrandKitRender();
+}
+function createBrandKit() {
+  if (state.brandKits.length >= MAX_BRAND_KITS) {
+    toast("error", t("brandKit.limit", { n: MAX_BRAND_KITS }));
+    return null;
+  }
+  const kit = normalizeKit({
+    id: `bk-${Date.now().toString(36)}`,
+    name: `${t("brandKit.defaultName")} ${state.brandKits.length + 1}`,
+  });
+  state.brandKits.push(kit);
+  settings.activeBrandKit = kit.id;
+  saveSettings();
+  saveBrandKits();
+  ensureBrandKitAssets().then(() => renderNow());
+  toast("ok", t("brandKit.created", { name: kit.name }));
+  return kit;
+}
+async function deleteBrandKit(id) {
+  const kit = state.brandKits.find((k) => k.id === id);
+  if (!kit) return false;
+  if (!confirm(t("brandKit.deleteConfirm", { name: kit.name }))) return false;
+  state.brandKits = state.brandKits.filter((k) => k.id !== id);
+  if (settings.activeBrandKit === id) { settings.activeBrandKit = ""; saveSettings(); }
+  await idbDelete("assets", kitLogoStoreKey(id));
+  delete state.customAssets[kitAsset(id)];
+  state.brandKitLogos.delete(id);
+  saveBrandKits();
+  renderNow();
+  toast("ok", t("brandKit.deleted"));
+  return true;
+}
+async function setBrandKitLogo(file) {
+  const kit = activeBrandKit();
+  if (!kit || !file) return false;
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  await idbPut("assets", kitLogoStoreKey(kit.id), bytes.buffer);
+  state.engine.register_asset(kitAsset(kit.id), bytes);
+  state.customAssets[kitAsset(kit.id)] = bytes;
+  state.brandKitLogos.add(kit.id);
+  updateBrandKit({ logo: true });
+  toast("ok", t("brandKit.logoApplied"));
+  return true;
+}
+async function clearBrandKitLogo() {
+  const kit = activeBrandKit();
+  if (!kit) return false;
+  await idbDelete("assets", kitLogoStoreKey(kit.id));
+  delete state.customAssets[kitAsset(kit.id)];
+  state.brandKitLogos.delete(kit.id);
+  updateBrandKit({ logo: false });
+  return true;
+}
+/**
+ * Activate (or clear) a kit. `skipPreset` guards the preset↔kit loop:
+ * a kit may pin an export preset and a preset may pin a kit.
+ */
+function activateBrandKit(id, { skipPreset = false, silent = false } = {}) {
+  const kit = state.brandKits.find((k) => k.id === id) ?? null;
+  settings.activeBrandKit = kit?.id ?? "";
+  saveSettings();
+  if (kit && !skipPreset && kit.exportPresetId) applyPreset(kit.exportPresetId, { skipBrandKit: true });
+  renderBrandKitSettings();
+  ensureBrandKitAssets().then(() => renderNow());
+  if (!silent) {
+    if (kit && kit.logo && !state.brandKitLogos.has(kit.id)) toast("error", t("brandKit.logoMissing"));
+    else toast(kit ? "ok" : "info", kit ? t("brandKit.applied", { name: kit.name }) : t("brandKit.cleared"));
+  }
+  return kit;
+}
+/** Render the settings section: list, active selector and the editor form. */
+function renderBrandKitSettings() {
+  const sel = $("brandKitActive");
+  if (!sel) return;
+  const kits = state.brandKits;
+  const opt = (value, label) => `<option value="${escapeHtml(value)}">${escapeHtml(label)}</option>`;
+  sel.innerHTML = opt("", t("brandKit.none")) + kits.map((k) => opt(k.id, k.name)).join("");
+  sel.value = activeBrandKit()?.id ?? "";
+  if ($("brandKitList")) {
+    $("brandKitList").innerHTML = kits.length
+      ? kits.map((k) => {
+        const on = k.id === settings.activeBrandKit ? " on" : "";
+        const badges = [
+          k.logo ? t("brandKit.badgeLogo") : "",
+          k.watermark?.enabled && k.watermark.text ? t("brandKit.badgeWatermark") : "",
+        ].filter(Boolean).join(" · ");
+        return `<button type="button" class="brand-kit-item${on}" data-kit="${escapeHtml(k.id)}">`
+          + `<span class="brand-kit-dot"></span><b>${escapeHtml(k.name)}</b>`
+          + `<span class="brand-kit-badges">${escapeHtml(badges)}</span></button>`;
+      }).join("")
+      : `<p class="muted brand-kit-empty">${escapeHtml(t("brandKit.empty"))}</p>`;
+  }
+  const kit = activeBrandKit();
+  $("brandKitEditor")?.classList.toggle("hidden", !kit);
+  if (!kit) return;
+  $("brandKitName").value = kit.name;
+  $("brandKitLogoName").textContent = kit.logo ? t("brandKit.logoSet") : t("brandKit.logoNone");
+  $("brandKitLogoClear").disabled = !kit.logo;
+  $("brandKitWmOn").checked = !!kit.watermark?.enabled;
+  $("brandKitWmText").value = kit.watermark?.text ?? "";
+  $("brandKitWmText").disabled = !kit.watermark?.enabled;
+  $("brandKitWmPos").value = kit.watermark?.position ?? "bottom-right";
+  const customColor = !!kit.watermark?.color && kit.watermark.color !== "auto";
+  $("brandKitColorOn").checked = customColor;
+  $("brandKitColor").value = customColor ? kit.watermark.color : "#FFFFFF";
+  $("brandKitColor").disabled = !customColor;
+  const fontSel = $("brandKitFont");
+  fontSel.innerHTML = opt("", t("tweak.fontDefault"))
+    + state.fonts.map((f) => opt(f.family, f.family)).join("");
+  fontSel.value = kit.textDefaults?.fontFamily ?? "";
+  const presetSel = $("brandKitPreset");
+  presetSel.innerHTML = opt("", t("brandKit.presetNone"))
+    + allPresets().map((p) => opt(p.id, t(p.name))).join("");
+  presetSel.value = allPresets().some((p) => p.id === kit.exportPresetId) ? kit.exportPresetId : "";
 }
 
 /* ------------------------------------------------------------------- utils */
@@ -161,12 +386,16 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if
 function overridesStore() { try { return JSON.parse(localStorage.getItem(LS.overrides) ?? "{}"); } catch { return {}; } }
 function loadOverrides(id) {
   const stored = overridesStore()[id] ?? {};
+  // P5: kit text defaults sit between the template and the app defaults; an
+  // explicitly saved per-template tweak (`stored`) still wins.
+  const kitText = brandKitTextDefaults(id);
+  const kitHasColor = !!(kitText?.useColor && kitText.textColor);
   return {
     fontSizeScale: settings.defaultFontSize ?? 1,
     paddingScale: 1,
-    useColor: settings.defaultUseColor ?? false,
-    textColor: settings.defaultTextColor ?? "#111111",
-    fontFamily: settings.fontFamily ?? "",
+    useColor: kitHasColor || (settings.defaultUseColor ?? false),
+    textColor: kitHasColor ? kitText.textColor : (settings.defaultTextColor ?? "#111111"),
+    fontFamily: kitText?.fontFamily || settings.fontFamily || "",
     ...stored,
   };
 }
@@ -351,6 +580,29 @@ function updateFreeSpec(fn) {
   fn(state.freeSpec);
   renderNow();
 }
+/// P7: add free-collage items for photos appended by a canvas drop. The point is
+/// normalized to the collage canvas; extra files fan out slightly instead of
+/// stacking exactly on top of each other.
+function appendFreePhotos(from, to, point) {
+  const spec = state.freeSpec;
+  if (!spec) return;
+  let z = spec.items.reduce((m, it) => Math.max(m, it.z ?? 0), 0);
+  const px = Number(point?.x);
+  const py = Number(point?.y);
+  const bx = Number.isFinite(px) ? Math.min(0.95, Math.max(0.05, px)) : 0.5;
+  const by = Number.isFinite(py) ? Math.min(0.95, Math.max(0.05, py)) : 0.5;
+  for (let i = from; i < to; i++) {
+    const k = i - from;
+    spec.items.push({
+      photo: i,
+      x: Math.min(0.95, Math.max(0.05, bx + k * 0.04)),
+      y: Math.min(0.95, Math.max(0.05, by + k * 0.04)),
+      w: 0.4,
+      rotation: 0,
+      z: ++z,
+    });
+  }
+}
 
 /* ----------------------------------------------------------- line editor */
 function lineEdits() { try { return JSON.parse(localStorage.getItem(LS.lineEdits) ?? "{}"); } catch { return {}; } }
@@ -425,6 +677,10 @@ function effectiveTemplateJson() {
       }
     }
   }
+  // P5: brand kit slots (logo / watermark / text defaults) resolve here, in
+  // the host. `brandKitTemplate` also strips a template-level `brandKit`
+  // reference, which the engine's deny_unknown_fields would reject.
+  brandKitTemplate(clone);
   return JSON.stringify(clone);
 }
 
@@ -452,25 +708,391 @@ function recordRecent(id) {
   localStorage.setItem(LS.recent, JSON.stringify(next));
 }
 
+/* ------------------------------------- P4 template favorites & collections */
+// Favorites and collections keep ordered template ids only. The template JSON
+// stays in the built-in registry / user-template store; deleting a collection
+// never touches a template, and a user template can be referenced like any other.
+function loadTemplateFavorites() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LS.favTpl) ?? '[]');
+    if (!Array.isArray(raw)) return [];
+    return [...new Set(raw.filter((x) => typeof x === 'string'))];
+  } catch { return []; }
+}
+function loadTemplateCollections() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(LS.collections) ?? '[]');
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    return raw
+      .filter((c) => c && typeof c.id === 'string' && typeof c.name === 'string' && Array.isArray(c.ids))
+      .map((c) => ({
+        id: c.id,
+        name: String(c.name).slice(0, 60),
+        ids: [...new Set(c.ids.filter((x) => typeof x === 'string'))],
+      }))
+      .filter((c) => {
+        if (seen.has(c.id)) return false;
+        seen.add(c.id);
+        return true;
+      });
+  } catch { return []; }
+}
+let templateFavorites = loadTemplateFavorites();
+let templateCollections = loadTemplateCollections();
+let activeCollection = '';
+function saveTemplateLibrary() {
+  localStorage.setItem(LS.favTpl, JSON.stringify(templateFavorites));
+  localStorage.setItem(LS.collections, JSON.stringify(templateCollections));
+}
+function normalizeTemplateCat() {
+  if (activeCat === 'fav' && !templateFavorites.length) activeCat = 'all';
+  if (activeCat === 'collections' && !templateCollections.length) activeCat = 'all';
+  if (activeCollection && !templateCollections.some((c) => c.id === activeCollection)) activeCollection = '';
+}
+function templateLibraryMeta() {
+  return new Map([...state.templates, ...state.userTemplates].map((x) => [x.id, x]));
+}
+function activeCollectionIds() {
+  const selected = templateCollections.find((c) => c.id === activeCollection);
+  if (selected) return [...selected.ids];
+  const seen = new Set();
+  const out = [];
+  for (const c of templateCollections) {
+    for (const id of c.ids) {
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+function templateChipDefs() {
+  const defs = [['all', t('chip.all')], ['mine', t('chip.mine')]];
+  if (recentIds().length) defs.push(['recent', t('chip.recent')]);
+  if (templateFavorites.length) defs.push(['fav', t('chip.fav')]);
+  if (templateCollections.length) defs.push(['collections', t('chip.collections')]);
+  for (const c of CATS) defs.push([c, t('cat.' + c)]);
+  return defs;
+}
+function renderTemplateChips(container, onPick) {
+  container.innerHTML = '';
+  for (const [id, label] of templateChipDefs()) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    b.dataset.cat = id;
+    b.className = activeCat === id ? 'on' : '';
+    b.onclick = () => { activeCat = id; onPick(); };
+    container.appendChild(b);
+  }
+}
+function rebuildTemplateLibraryViews() {
+  normalizeTemplateCat();
+  buildWall();
+  buildTemplatePicker();
+}
+function toggleTemplateFav(id) {
+  if (!id) return;
+  const i = templateFavorites.indexOf(id);
+  if (i >= 0) templateFavorites.splice(i, 1);
+  else templateFavorites.push(id);
+  saveTemplateLibrary();
+  rebuildTemplateLibraryViews();
+}
+function createTemplateCollection(name, ids = []) {
+  const clean = String(name || '').trim().slice(0, 60);
+  const id = 'col-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+  const coll = { id, name: clean, ids: [] };
+  for (const tplId of ids) if (typeof tplId === 'string' && !coll.ids.includes(tplId)) coll.ids.push(tplId);
+  templateCollections.push(coll);
+  saveTemplateLibrary();
+  rebuildTemplateLibraryViews();
+  return coll;
+}
+function renameTemplateCollection(id, name) {
+  const coll = templateCollections.find((c) => c.id === id);
+  if (!coll) return null;
+  coll.name = String(name || '').trim().slice(0, 60);
+  saveTemplateLibrary();
+  rebuildTemplateLibraryViews();
+  return coll;
+}
+function deleteTemplateCollection(id) {
+  const i = templateCollections.findIndex((c) => c.id === id);
+  if (i < 0) return false;
+  templateCollections.splice(i, 1);
+  if (activeCollection === id) activeCollection = '';
+  saveTemplateLibrary();
+  rebuildTemplateLibraryViews();
+  return true;
+}
+function toggleTemplateInCollection(collectionId, tplId) {
+  const coll = templateCollections.find((c) => c.id === collectionId);
+  if (!coll || !tplId) return null;
+  const i = coll.ids.indexOf(tplId);
+  if (i >= 0) coll.ids.splice(i, 1);
+  else coll.ids.push(tplId);
+  saveTemplateLibrary();
+  rebuildTemplateLibraryViews();
+  return i < 0;
+}
+function collectionFileName(name) {
+  // Windows/macOS-safe download name: strip path separators, reserved
+  // punctuation, control chars and trailing dots/spaces.
+  const clean = String(name || '')
+    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+    .replace(/[. ]+$/g, '')
+    .trim();
+  return (clean || 'collection').slice(0, 120);
+}
+function exportTemplateCollection(id) {
+  const coll = templateCollections.find((c) => c.id === id);
+  if (!coll) return;
+  const payload = buildCollectionPayload(coll.name, coll.ids);
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = collectionFileName(coll.name) + '.fgcoll';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+  toast('ok', t('collections.exported'));
+}
+
+// P4 closure: `.fgcoll` is a collection manifest, not a template container.
+// The import path therefore never hands the payload to the engine or to the
+// `.fgt` importer; it only accepts ids that already resolve in this library.
+// Validation is transactional (one bad/unknown id rejects the whole file) so
+// no template reference is silently dropped. See docs/reports/v1.6.0/PROGRESS.md §12.5.1.
+function collectionImportErrorText(result) {
+  const shown = (value) => {
+    if (typeof value === 'string') return value || '""';
+    try {
+      const text = JSON.stringify(value);
+      return text === undefined ? '?' : text.slice(0, 80);
+    } catch { return String(value); }
+  };
+  switch (result.code) {
+    case 'badJson': return t('collections.importBadJson');
+    case 'wrongFormat': return t('collections.importWrongFormat');
+    case 'unsupportedVersion': return t('collections.importVersion', { version: shown(result.version) });
+    case 'invalidName': return t('collections.importName');
+    case 'invalidTemplates': return t('collections.importTemplates');
+    case 'invalidTemplateId': return t('collections.importTemplateId', { index: result.index + 1, id: shown(result.id) });
+    case 'unknownTemplates': return t('collections.importUnknown', { ids: result.ids.join(', ') });
+    default: return t('collections.importFailed');
+  }
+}
+async function importCollectionFile(file) {
+  if (!file) return false;
+  // Extension + size are the cheap gates; the format/version gate below is
+  // what makes a raw JSON or a `.fgt` template fail loudly instead of posing
+  // as a collection.
+  if (!/\.fgcoll$/i.test(file.name || '')) {
+    toast('error', t('collections.importExt'));
+    return false;
+  }
+  if (file.size > COLLECTION_MAX_BYTES) {
+    toast('error', t('collections.importTooLarge', { max: Math.round(COLLECTION_MAX_BYTES / 1024) }));
+    return false;
+  }
+  let text;
+  try {
+    text = await file.text();
+  } catch {
+    toast('error', t('collections.importReadFailed'));
+    return false;
+  }
+  const parsed = parseCollectionText(text, new Set(templateLibraryMeta().keys()));
+  if (!parsed.ok) {
+    console.warn('collection import rejected:', parsed.code, parsed.ids ?? parsed.id ?? parsed.version ?? '');
+    toast('error', collectionImportErrorText(parsed));
+    return false;
+  }
+  const coll = createTemplateCollection(parsed.collection.name, parsed.collection.templates);
+  // Show the result instead of leaving the user on whatever filter was active.
+  activeCat = 'collections';
+  activeCollection = coll.id;
+  rebuildTemplateLibraryViews();
+  toast('ok', t('collections.imported', { name: coll.name, count: coll.ids.length }));
+  return true;
+}
+
+let collectionDialogMode = 'new';
+let collectionDialogId = null;
+function openCollectionDialog(mode, id = null) {
+  if ((mode === 'rename' || mode === 'delete') && !templateCollections.some((c) => c.id === id)) return;
+  const coll = templateCollections.find((c) => c.id === id);
+  collectionDialogMode = mode;
+  collectionDialogId = id;
+  const titleKey = mode === 'rename' ? 'collections.renameTitle' : mode === 'delete' ? 'collections.deleteTitle' : 'collections.newTitle';
+  const hintKey = mode === 'delete' ? 'collections.deleteConfirm' : mode === 'rename' ? 'collections.renameHint' : 'collections.newHint';
+  $('collectionDialogTitle').setAttribute('data-i18n', titleKey);
+  $('collectionDialogTitle').textContent = t(titleKey);
+  $('collectionDialogHint').setAttribute('data-i18n', hintKey);
+  $('collectionDialogHint').textContent = t(hintKey);
+  $('collectionSave').setAttribute('data-i18n', mode === 'delete' ? 'collections.delete' : 'collections.save');
+  $('collectionNameField').classList.toggle('hidden', mode === 'delete');
+  $('collectionName').value = mode === 'rename' && coll ? coll.name : '';
+  $('collectionSave').textContent = mode === 'delete' ? t('collections.delete') : t('collections.save');
+  $('collectionSave').className = mode === 'delete' ? 'btn small' : 'btn small primary';
+  $('collectionDialog').classList.remove('hidden');
+  if (mode !== 'delete') setTimeout(() => $('collectionName').focus(), 30);
+}
+function closeCollectionDialog() {
+  $('collectionDialog').classList.add('hidden');
+  collectionDialogMode = 'new';
+  collectionDialogId = null;
+}
+function submitCollectionDialog() {
+  if (collectionDialogMode === 'delete') {
+    deleteTemplateCollection(collectionDialogId);
+    closeCollectionDialog();
+    toast('ok', t('collections.deleted'));
+    return;
+  }
+  const name = $('collectionName').value.trim();
+  if (!name) { toast('error', t('collections.nameRequired')); $('collectionName').focus(); return; }
+  if (collectionDialogMode === 'rename') {
+    const coll = renameTemplateCollection(collectionDialogId, name);
+    closeCollectionDialog();
+    if (coll) toast('ok', t('collections.renamed', { name: coll.name }));
+  } else {
+    const coll = createTemplateCollection(name);
+    closeCollectionDialog();
+    toast('ok', t('collections.created', { name: coll.name }));
+  }
+}
+
+let collectionPickTemplate = null;
+function renderCollectionPickList() {
+  const list = $('collectionPickList');
+  if (!list) return;
+  list.innerHTML = '';
+  if (!templateCollections.length) {
+    const p = document.createElement('p');
+    p.className = 'muted';
+    p.textContent = t('collections.emptyPick');
+    list.appendChild(p);
+  }
+  for (const coll of templateCollections) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'pick-chip' + (collectionPickTemplate && coll.ids.includes(collectionPickTemplate) ? ' on' : '');
+    b.dataset.collection = coll.id;
+    b.textContent = coll.name + ' · ' + coll.ids.length;
+    b.onclick = () => {
+      if (!collectionPickTemplate) return;
+      const added = toggleTemplateInCollection(coll.id, collectionPickTemplate);
+      renderCollectionPickList();
+      if (added !== null) toast('ok', t(added ? 'collections.added' : 'collections.removed', { name: coll.name }));
+    };
+    list.appendChild(b);
+  }
+  $('collectionPickCreate').disabled = !$('collectionPickName').value.trim();
+}
+function openCollectionPick(tplId) {
+  if (!tplId) return;
+  collectionPickTemplate = tplId;
+  $('collectionPickName').value = '';
+  $('collectionPick').classList.remove('hidden');
+  renderCollectionPickList();
+  setTimeout(() => $('collectionPickName').focus(), 30);
+}
+function closeCollectionPick() {
+  $('collectionPick').classList.add('hidden');
+  collectionPickTemplate = null;
+}
+function createAndAddCollection() {
+  const name = $('collectionPickName').value.trim();
+  if (!name) { toast('error', t('collections.nameRequired')); $('collectionPickName').focus(); return; }
+  const coll = createTemplateCollection(name, collectionPickTemplate ? [collectionPickTemplate] : []);
+  $('collectionPickName').value = '';
+  renderCollectionPickList();
+  toast('ok', t('collections.added', { name: coll.name }));
+}
+function updateCollectionBar() {
+  const bar = $('collectionBar');
+  if (!bar) return;
+  normalizeTemplateCat();
+  const show = activeCat === 'collections' && templateCollections.length > 0;
+  bar.classList.toggle('hidden', !show);
+  if (!show) { $('collectionSelect').value = ''; return; }
+  const sel = $('collectionSelect');
+  sel.innerHTML = '';
+  const mk = (value, label) => {
+    const o = document.createElement('option');
+    o.value = value;
+    o.textContent = label;
+    sel.appendChild(o);
+  };
+  mk('', t('collections.all') + ' · ' + templateCollections.length);
+  for (const c of templateCollections) mk(c.id, c.name + ' · ' + c.ids.length);
+  sel.value = activeCollection;
+  $('collectionRename').disabled = !activeCollection;
+  $('collectionDelete').disabled = !activeCollection;
+  $('collectionExport').disabled = !activeCollection;
+}
+function wireTemplateCollections() {
+  $('wallCollectionNew').onclick = () => openCollectionDialog('new');
+  $('collectionImport').onclick = () => $('collectionImportFile').click();
+  $('collectionImportFile').onchange = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file) await importCollectionFile(file);
+  };
+  $('collectionSelect').onchange = (e) => { activeCollection = e.target.value; buildWall(); };
+  $('collectionRename').onclick = () => { if (activeCollection) openCollectionDialog('rename', activeCollection); };
+  $('collectionDelete').onclick = () => { if (activeCollection) openCollectionDialog('delete', activeCollection); };
+  $('collectionExport').onclick = () => { if (activeCollection) exportTemplateCollection(activeCollection); };
+  $('collectionSave').onclick = submitCollectionDialog;
+  $('collectionCancel').onclick = closeCollectionDialog;
+  $('collectionDialogClose').onclick = closeCollectionDialog;
+  $('collectionDialogBackdrop').onclick = closeCollectionDialog;
+  $('collectionName').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); submitCollectionDialog(); } };
+  $('collectionPickClose').onclick = closeCollectionPick;
+  $('collectionPickDone').onclick = closeCollectionPick;
+  $('collectionPickBackdrop').onclick = closeCollectionPick;
+  $('collectionPickCreate').onclick = createAndAddCollection;
+  $('collectionPickName').oninput = () => { $('collectionPickCreate').disabled = !$('collectionPickName').value.trim(); };
+  $('collectionPickName').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); createAndAddCollection(); } };
+}
+function reloadTemplateLibrary() {
+  templateFavorites = loadTemplateFavorites();
+  templateCollections = loadTemplateCollections();
+  activeCollection = '';
+  activeCat = 'all';
+  buildWall();
+  buildTemplatePicker();
+}
+
 function filteredTemplates() {
+  normalizeTemplateCat();
   let all;
   if (activeCat === "mine") {
     all = state.userTemplates.map((u) => ({ id: u.id, name: u.name, category: "user" }));
   } else if (activeCat === "recent") {
     // Recency order is the order of the ring buffer, not the library order.
-    const byId = new Map([...state.templates, ...state.userTemplates].map((x) => [x.id, x]));
+    const byId = templateLibraryMeta();
     all = recentIds().map((id) => byId.get(id)).filter(Boolean);
+  } else if (activeCat === "fav") {
+    // Favorites are an ordered id list; references never copy template JSON.
+    const byId = templateLibraryMeta();
+    all = templateFavorites.map((id) => byId.get(id)).filter(Boolean);
+  } else if (activeCat === "collections") {
+    const byId = templateLibraryMeta();
+    all = activeCollectionIds().map((id) => byId.get(id)).filter(Boolean);
   } else {
     all = state.templates;
   }
+  const special = activeCat === "all" || activeCat === "mine" || activeCat === "recent" ||
+    activeCat === "fav" || activeCat === "collections";
   return all.filter(
-    (x) => (activeCat === "all" || activeCat === "mine" || activeCat === "recent" || x.category === activeCat) &&
+    (x) => x && (special || x.category === activeCat) &&
       (!templateQuery || x.name.toLowerCase().includes(templateQuery) || x.id.includes(templateQuery))
   );
-}
-
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
 function tplName(tpl) {
@@ -511,19 +1133,7 @@ function thumbSrc(tpl) {
 }
 function buildTemplatePicker() {
   const chips = $("catChips");
-  chips.innerHTML = "";
-  const mk = (id, label) => {
-    const b = document.createElement("button");
-    b.textContent = label;
-    b.dataset.cat = id;
-    b.className = activeCat === id ? "on" : "";
-    b.onclick = () => { activeCat = id; buildTemplatePicker(); };
-    chips.appendChild(b);
-  };
-  mk("all", t("chip.all"));
-  mk("mine", t("chip.mine"));
-  if (recentIds().length) mk("recent", t("chip.recent"));
-  for (const c of CATS) mk(c, t("cat." + c));
+  renderTemplateChips(chips, () => buildTemplatePicker());
 
   const list = filteredTemplates();
   $("tplCount").textContent = `${list.length}`;
@@ -544,6 +1154,17 @@ function buildTemplatePicker() {
       (isUser ? `<span class="badge">${t("chip.mine")}</span>` : "") +
       `<span class="tname">${escapeHtml(tplName(tpl))}</span>` +
       `<button class="zoom">⤢</button>`;
+    cell.dataset.id = tpl.id;
+    const favBtn = document.createElement("button");
+    favBtn.type = "button";
+    favBtn.className = "fav" + (templateFavorites.includes(tpl.id) ? " on" : "");
+    favBtn.textContent = "★";
+    const favLabel = t(templateFavorites.includes(tpl.id) ? "tpl.unfav" : "tpl.fav");
+    favBtn.title = favLabel;
+    favBtn.setAttribute("aria-label", favLabel);
+    favBtn.setAttribute("aria-pressed", String(templateFavorites.includes(tpl.id)));
+    favBtn.onclick = (e) => { e.stopPropagation(); toggleTemplateFav(tpl.id); };
+    cell.appendChild(favBtn);
     cell.onclick = (e) => {
       if (e.target.classList.contains("zoom")) { e.stopPropagation(); openLightbox(tpl.id); return; }
       if (state.photos.length) selectTemplate(tpl.id);
@@ -586,6 +1207,7 @@ function showWall() {
     $("wall").classList.remove("hidden");
     $("editor").classList.add("hidden");
   });
+  resetCompare();
   buildWall();
 }
 function showEditor() {
@@ -598,6 +1220,8 @@ function showEditor() {
   else showTemplatePreview();
   requestAnimationFrame(() => { if (state.zoom.autoFit) fitStage(); });
   setTimeout(() => { if (state.zoom.autoFit) fitStage(); }, 240);
+  syncCompare();
+  syncLayoutGuidesButton();
 }
 function showTemplatePreview() {
   const tpl = currentTemplateObject();
@@ -674,19 +1298,7 @@ function showWallSkeleton() {
 }
 function buildWall() {
   const tabs = $("wallCats");
-  tabs.innerHTML = "";
-  const mk = (id, label) => {
-    const b = document.createElement("button");
-    b.textContent = label;
-    b.dataset.cat = id;
-    b.className = activeCat === id ? "on" : "";
-    b.onclick = () => { activeCat = id; buildWall(); buildTemplatePicker(); };
-    tabs.appendChild(b);
-  };
-  mk("all", t("chip.all"));
-  mk("mine", t("chip.mine"));
-  if (recentIds().length) mk("recent", t("chip.recent"));
-  for (const c of CATS) mk(c, t("cat." + c));
+  renderTemplateChips(tabs, () => { buildWall(); buildTemplatePicker(); });
 
   const list = filteredTemplates();
   $("wallCount").textContent = t("wall.count", { n: list.length });
@@ -700,6 +1312,7 @@ function buildWall() {
   // Disconnect before the early return below, so an emptied wall does not leave
   // the previous run's cells observed.
   const io = revealObserver("wall", { rootMargin: "140px" });
+  updateCollectionBar();
   if (!list.length) {
     const empty = document.createElement("div");
     empty.className = "wall-empty";
@@ -726,6 +1339,26 @@ function buildWall() {
       marksHtml +
       `<div class="wall-name"><b>${escapeHtml(tplName(tpl))}</b><span class="wall-cat"></span></div>` +
       `<div class="wall-actions"><button class="use">${t("wall.use")}</button><button class="icon" title="${t("wall.preview")}">⤢</button></div>`;
+    cell.dataset.id = tpl.id;
+    const favNow = templateFavorites.includes(tpl.id);
+    const favBtn = document.createElement("button");
+    favBtn.type = "button";
+    favBtn.className = "wall-fav" + (favNow ? " on" : "");
+    favBtn.textContent = "★";
+    const favLabel = t(favNow ? "tpl.unfav" : "tpl.fav");
+    favBtn.title = favLabel;
+    favBtn.setAttribute("aria-label", favLabel);
+    favBtn.setAttribute("aria-pressed", String(favNow));
+    favBtn.onclick = (e) => { e.stopPropagation(); toggleTemplateFav(tpl.id); };
+    cell.appendChild(favBtn);
+    const collectBtn = document.createElement("button");
+    collectBtn.type = "button";
+    collectBtn.className = "wall-collect";
+    collectBtn.textContent = "＋";
+    collectBtn.title = t("tpl.collect");
+    collectBtn.setAttribute("aria-label", t("tpl.collect"));
+    collectBtn.onclick = (e) => { e.stopPropagation(); openCollectionPick(tpl.id); };
+    cell.appendChild(collectBtn);
     cell.querySelector(".wall-cat").textContent = catLabel;
     // Readable name for the role above: the template plus its category.
     cell.setAttribute("aria-label", `${tplName(tpl)} · ${catLabel || t("wall.use")}`);
@@ -733,10 +1366,14 @@ function buildWall() {
       if (e.target.classList.contains("icon")) { e.stopPropagation(); openLightbox(tpl.id); return; }
       useTemplate(tpl.id);
     };
-    cell.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); useTemplate(tpl.id); } };
+    cell.onkeydown = (e) => {
+      if (e.target !== cell) return;
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); useTemplate(tpl.id); }
+    };
     grid.appendChild(cell);
     io.observe(cell);
   }
+  updateCollectionBar();
 }
 
 let layoutQuery = "";
@@ -1055,9 +1692,26 @@ async function heicToJpeg(file) {
     try { image?.free?.(); } catch { /* best effort */ }
   }
 }
-async function acceptFiles(fileList) {
+async function acceptFiles(fileList, opts = {}) {
+  // P7: a canvas drop on an existing free collage appends; every other entry
+  // point (button, file picker, paste) keeps the historical clear-and-rebuild.
+  const append = opts.append === true && state.freeCollage === true;
   const files = [...fileList].filter((f) => /image\//.test(f.type) || /\.(jpe?g|png|webp|tiff?|heic|heif)$/i.test(f.name));
   if (!files.length) { toast("error", t("err.decode")); return; }
+  // P2 (night7 FG-⑨): hard preflight before any byte is decoded — an over-limit
+  // drop used to OOM the WebView halfway through (50 × 30 MB ≈ 1.5 GB). The
+  // 64-file cap also surfaces the engine's free-collage item limit up front
+  // instead of failing late at render time.
+  const verdict = validateImport(files, IMPORT_LIMITS, {
+    count: append ? state.photos.length : 0,
+    bytes: append ? state.photos.reduce((s, p) => s + (p.bytes?.length || 0), 0) : 0,
+  });
+  if (!verdict.ok) {
+    toast("error", verdict.code === "tooMany"
+      ? t("err.importTooMany", { n: verdict.count, max: verdict.max })
+      : t("err.importTooLarge", { mb: Math.round(verdict.bytes / 1048576), maxMb: Math.round(verdict.max / 1048576) }));
+    return;
+  }
   const prepared = [];
   for (const f of files) {
     if (HEIC_RE.test(f.name)) {
@@ -1068,7 +1722,8 @@ async function acceptFiles(fileList) {
     }
   }
   if (!prepared.length) return;
-  state.photos = [];
+  if (!append) state.photos = [];
+  const firstAdded = state.photos.length;
   for (const item of prepared) {
     try {
       const bytes = new Uint8Array(await item.file.arrayBuffer());
@@ -1091,12 +1746,19 @@ async function acceptFiles(fileList) {
     }
   }
   if (!state.photos.length) return;
-  if (state.freeCollage) state.freeSpec = freeSpecDefault();
+  if (!append) {
+    if (state.freeCollage) state.freeSpec = freeSpecDefault();
+  } else {
+    if (!state.freeSpec) state.freeSpec = freeSpecDefault();
+    appendFreePhotos(firstAdded, state.photos.length, opts.point);
+  }
   updateFileMeta();
   showExif();
   updateBrandDetected();
   await showSource();
   await renderNow();
+  if (append) window.__fgEditor?.onModeChanged?.("collage");
+  syncCompare();
 }
 function updateFileMeta() {
   const meta = $("fileMeta");
@@ -1119,6 +1781,7 @@ async function showSource() {
   if (!state.photos.length) return;
   state.sourceUrl = URL.createObjectURL(new Blob([state.photos[0].bytes]));
   setStage(state.sourceUrl, t("stage.original"));
+  syncCompare();
 }
 
 /* v0.9.4: double-buffered stage. The previous frame stays visible until the
@@ -1151,12 +1814,204 @@ function setStage(url, label) {
     dropPrev();
     try { await window.__fgEditor?.onStageLoaded?.(); } catch (e) { console.error("stage refresh:", e); }
     state.stagePainted = seq;
+    if (compareVisible()) syncCompareOverlay();
+    syncLayoutGuidesButton();
   };
   img.onerror = () => { dropPrev(); };
   img.src = url;
   window.__fgEditor?.onStage?.(img);
   $("stagePlaceholder").classList.add("hidden");
   if (label) $("stageLabel").textContent = label;
+}
+
+/* ------------------------------------------- P8: compare with the original */
+/* Hold "\" or long-press the canvas (500 ms) to put the untouched source photo
+   on top of the rendered stage. The overlay reuses state.sourceUrl — the blob
+   URL created by showSource() — so comparing never decodes the photo a second
+   time (a 60 MP RGBA buffer would cost ~240 MB). It is pure DOM: the renderer
+   is not called while the overlay is held, and the overlay mirrors the canvas
+   transform so it tracks zoom/pan. */
+const COMPARE_LONG_PRESS_MS = 500;
+const COMPARE_MOVE_TOLERANCE = 8;
+let compareSticky = false;    // toolbar toggle latched on
+let compareKeyHeld = false;   // "\" currently held
+let compareLongHeld = false;  // canvas long press currently held
+let comparePress = null;      // pending long-press gesture
+let compareLongTimer = null;
+let compareObserver = null;
+
+function compareReady() {
+  return !!state.sourceUrl && state.photos.length > 0;
+}
+function compareVisible() {
+  return compareSticky || compareKeyHeld || compareLongHeld;
+}
+function compareTyping(el) {
+  const node = el ?? document.activeElement;
+  return !!node && (node.isContentEditable === true || /^(INPUT|TEXTAREA|SELECT)$/.test(node.tagName || ""));
+}
+function syncCompareButton() {
+  const btn = $("compareBtn");
+  if (!btn) return;
+  const ready = compareReady();
+  btn.disabled = !ready;
+  btn.classList.toggle("on", ready && compareSticky);
+  btn.setAttribute("aria-pressed", String(ready && compareSticky));
+}
+function stopCompareObserver() {
+  if (!compareObserver) return;
+  compareObserver.disconnect();
+  compareObserver = null;
+}
+function startCompareObserver() {
+  if (compareObserver || typeof MutationObserver === "undefined") return;
+  const wrap = $("canvasWrap");
+  const stage = wrap?.querySelector("img");
+  if (!wrap || !stage) return;
+  compareObserver = new MutationObserver(() => syncCompareOverlay());
+  compareObserver.observe(wrap, { attributes: true, attributeFilter: ["style"] });
+  compareObserver.observe(stage, { attributes: true, attributeFilter: ["style", "src"] });
+}
+function syncCompareOverlay() {
+  const ov = $("compareOverlay");
+  const img = $("compareImg");
+  if (!ov || !img) return;
+  const wrap = $("canvasWrap");
+  const stage = wrap?.querySelector("img");
+  if (!compareVisible() || !compareReady() || state.view !== "editor" || !stage || !stage.naturalWidth) {
+    ov.classList.add("hidden");
+    stopCompareObserver();
+    return;
+  }
+  // P8: the original photo is drawn into the frame photo zone, not over the
+  // whole frame. Extend templates pad the frame, so stretching the source over
+  // the stage would show the photo where the rendered frame has whitespace.
+  const frame = window.__fgEditor?.boxFrame?.();
+  const zone = window.__fgEditor?.photoZone?.();
+  if (!frame || !frame.w || !frame.h || !zone || !zone.w || !zone.h) {
+    ov.classList.add("hidden");
+    stopCompareObserver();
+    return;
+  }
+  if (img.getAttribute("src") !== state.sourceUrl) img.src = state.sourceUrl;
+  const transform = getComputedStyle(wrap).transform;
+  ov.style.transform = transform && transform !== "none" ? transform : "";
+  const sx = stage.offsetWidth / frame.w;
+  const sy = stage.offsetHeight / frame.h;
+  img.style.left = `${stage.offsetLeft + zone.x * sx}px`;
+  img.style.top = `${stage.offsetTop + zone.y * sy}px`;
+  img.style.width = `${zone.w * sx}px`;
+  img.style.height = `${zone.h * sy}px`;
+  ov.classList.remove("hidden");
+  startCompareObserver();
+}
+function syncCompare() {
+  syncCompareButton();
+  syncCompareOverlay();
+}
+function clearComparePress() {
+  if (compareLongTimer) clearTimeout(compareLongTimer);
+  compareLongTimer = null;
+  comparePress = null;
+}
+/* Leaving the editor drops any latched/held compare state so the wall never
+   inherits a stale overlay. */
+function resetCompare() {
+  compareSticky = false;
+  compareKeyHeld = false;
+  compareLongHeld = false;
+  clearComparePress();
+  syncCompare();
+}
+function wireCompare() {
+  $("compareBtn")?.addEventListener("click", () => {
+    if (!compareReady()) return;
+    compareSticky = !compareSticky;
+    syncCompare();
+  });
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "\\" && e.code !== "Backslash") return;
+    if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || compareTyping()) return;
+    if (!compareReady() || compareKeyHeld) return;
+    compareKeyHeld = true;
+    syncCompare();
+  });
+  window.addEventListener("keyup", (e) => {
+    if (e.key !== "\\" && e.code !== "Backslash") return;
+    if (!compareKeyHeld) return;
+    compareKeyHeld = false;
+    syncCompare();
+  });
+  window.addEventListener("blur", () => {
+    if (!compareKeyHeld && !compareLongHeld) return;
+    compareKeyHeld = false;
+    compareLongHeld = false;
+    clearComparePress();
+    syncCompare();
+  });
+  const vp = $("viewport");
+  if (!vp) return;
+  vp.addEventListener("pointerdown", (e) => {
+    if (!compareReady() || compareVisible() || e.button !== 0) return;
+    if (e.target.closest?.(".handle, .crop-rect")) return;
+    // Move-tolerant hold: a drag/scroll cancels before the timer fires, so the
+    // existing select/move/pan gestures keep working unchanged.
+    comparePress = { x: e.clientX, y: e.clientY, pointerId: e.pointerId, activated: false };
+    clearTimeout(compareLongTimer);
+    compareLongTimer = setTimeout(() => {
+      const press = comparePress;
+      if (!press || press.activated || compareVisible() || !compareReady()) return;
+      press.activated = true;
+      compareLongHeld = true;
+      syncCompare();
+    }, COMPARE_LONG_PRESS_MS);
+  }, { capture: true });
+  window.addEventListener("pointermove", (e) => {
+    const press = comparePress;
+    if (!press || press.activated || e.pointerId !== press.pointerId) return;
+    if (Math.hypot(e.clientX - press.x, e.clientY - press.y) <= COMPARE_MOVE_TOLERANCE) return;
+    clearComparePress();
+  });
+  const endPress = (e) => {
+    const press = comparePress;
+    if (!press) return;
+    if (e.pointerId !== undefined && e.pointerId !== press.pointerId) return;
+    clearComparePress();
+    if (compareLongHeld) {
+      compareLongHeld = false;
+      syncCompare();
+    }
+  };
+  window.addEventListener("pointerup", endPress);
+  window.addEventListener("pointercancel", endPress);
+}
+
+/* ------------------------------------------- P6: read-only layout guides */
+/* Session-only toggle: no localStorage key, so a reload starts with the layer
+   off. The editor owns the geometry; app.js only mirrors the button state. */
+function layoutGuidesReady() {
+  return state.view === "editor" && state.mode === "frame" && state.photos.length > 0
+    && !!window.__fgEditor?.setLayoutGuides;
+}
+function layoutGuidesOn() {
+  return window.__fgEditor?.layoutGuidesOn?.() === true;
+}
+function syncLayoutGuidesButton() {
+  const btn = $("layoutZonesBtn");
+  if (!btn) return;
+  const ready = layoutGuidesReady();
+  const on = ready && layoutGuidesOn();
+  btn.disabled = !ready;
+  btn.classList.toggle("on", on);
+  btn.setAttribute("aria-pressed", String(on));
+}
+function wireLayoutGuides() {
+  $("layoutZonesBtn")?.addEventListener("click", () => {
+    if (!layoutGuidesReady()) return;
+    const next = !layoutGuidesOn();
+    window.__fgEditor?.setLayoutGuides?.(next);
+    syncLayoutGuidesButton();
+  });
 }
 
 /* -------------------------------------------------------------- exif panel */
@@ -1595,6 +2450,7 @@ async function renderNow() {
     let fmt = "jpeg";
     if (state.mode === "frame") {
       await ensureFont(loadOverrides(state.templateId).fontFamily || settings.fontFamily);
+      await ensureBrandKitAssets();
       const tpl = effectiveTemplateJson();
       await ensureTemplateFonts(tpl);
       await ensureBuiltinAssets(tpl);
@@ -1613,15 +2469,17 @@ async function renderNow() {
       }
     } else if (state.freeCollage) {
       if (!state.freeSpec) state.freeSpec = freeSpecDefault();
+      if (!$("preview").checked) fmt = exportFormat();
       out = state.engine.render_free_collage(
         state.photos.map((p) => p.bytes),
         JSON.stringify(state.freeSpec),
-        "jpeg",
+        fmt,
         $("preview").checked,
       );
     } else {
+      if (!$("preview").checked) fmt = exportFormat();
       const lay = await (await fetch(BASE + `layouts/${state.layoutId}.json`)).text();
-      out = state.engine.render_collage(state.photos.map((p) => p.bytes), lay, "jpeg", $("preview").checked);
+      out = state.engine.render_collage(state.photos.map((p) => p.bytes), lay, fmt, $("preview").checked);
     }
     if (token !== renderToken) return;
     const ms = (performance.now() - t0).toFixed(0);
@@ -1802,29 +2660,71 @@ async function exportCurrent() {
     toast("ok", t("toast.exported", { name }));
 }
 
+/* P2 (night7 FG-⑥): batch export. The WASM render call itself is synchronous
+   (one call per image), so the scheduler yields a macrotask between images —
+   the page regains control, paints progress and processes the cancel click at
+   least once per image instead of freezing for the whole batch. Moving the
+   render into a Worker is tracked separately: the engine registers all fonts
+   and builtin assets at runtime from JS and keeps no byte cache to copy from,
+   so a worker needs a full state-sync protocol first. */
+let batchAbort = false;
+
+/// Lazy cancel button, placed after the 4px progress bar (inside it would be
+/// clipped by `.progress { overflow: hidden }`). Takes effect between images.
+function ensureProgressCancel() {
+  const wrap = $("progressWrap");
+  if (!wrap) return null;
+  let btn = $("progressCancel");
+  if (!btn) {
+    btn = document.createElement("button");
+    btn.id = "progressCancel";
+    btn.className = "btn small ghost";
+    btn.textContent = t("btn.cancel");
+    btn.setAttribute("data-i18n", "btn.cancel"); // re-applied on language switch
+    btn.addEventListener("click", () => {
+      batchAbort = true;
+      btn.disabled = true;
+      setStatus("busy", t("status.cancel"));
+    });
+    wrap.insertAdjacentElement("afterend", btn);
+  }
+  btn.classList.remove("hidden");
+  btn.disabled = false;
+  return btn;
+}
+
+/// Shared batch epilogue: progress text, toast, hide bar + cancel button.
+function finishBatchProgress(res) {
+  if (res.cancelled) toast("info", t("toast.batchCancelled", { n: res.ok }));
+  else toast("ok", t("toast.batchDone", { n: res.ok }));
+  setStatus("ready", t("status.ready"));
+  $("progressCancel")?.classList.add("hidden");
+  setTimeout(() => { $("progressWrap").classList.add("hidden"); $("progressBar").style.width = "0%"; }, 1000);
+}
+
 async function exportBatch() {
   const photos = state.photos.slice();
   const tpl = effectiveTemplateJson();
   const ojson = renderOverridesJson();
+  ensureProgressCancel();
   $("progressWrap").classList.remove("hidden");
   state.usedNames.clear();
-  let ok = 0;
-  for (let i = 0; i < photos.length; i++) {
-    try {
-      const fmt = exportFormat();
-      const out = state.engine.render_with_overrides(photos[i].bytes, tpl, fmt, false, ojson, exportMaxEdge(), settings.keepGps);
-      const name = uniqueName(`${stem(photos[i].name)}-${state.templateId}.${EXPORT_FORMATS[fmt].ext}`);
-      if (await saveBytes(out, name, { dialog: false })) ok++;
-    } catch (e) {
-      toast("error", `${photos[i].name}: ${localizeEngineError(e)}`);
-    }
-    $("progressBar").style.width = `${Math.round(((i + 1) / photos.length) * 100)}%`;
-    setStatus("busy", `${i + 1}/${photos.length}`);
-    await sleep(180);
-  }
-  setStatus("ready", t("status.ready"));
-  toast("ok", t("toast.batchDone", { n: ok }));
-  setTimeout(() => { $("progressWrap").classList.add("hidden"); $("progressBar").style.width = "0%"; }, 1000);
+  batchAbort = false;
+  const res = await runBatch(photos, async (photo) => {
+    const fmt = exportFormat();
+    const out = state.engine.render_with_overrides(photo.bytes, tpl, fmt, false, ojson, exportMaxEdge(), settings.keepGps);
+    const name = uniqueName(`${stem(photo.name)}-${state.templateId}.${EXPORT_FORMATS[fmt].ext}`);
+    return await saveBytes(out, name, { dialog: false });
+  }, {
+    shouldStop: () => batchAbort,
+    yieldMs: 180,
+    onError: (e, photo) => toast("error", `${photo.name}: ${localizeEngineError(e)}`),
+    onProgress: (done, total) => {
+      $("progressBar").style.width = `${Math.round((done / total) * 100)}%`;
+      setStatus("busy", `${done}/${total}`);
+    },
+  });
+  finishBatchProgress(res);
 }
 
 /* ---- v1.0.0 Step 6: keyboard shortcuts, export presets, batch naming ---- */
@@ -1883,13 +2783,18 @@ const BUILTIN_PRESETS = [
 const allPresets = () => [...BUILTIN_PRESETS, ...(settings.exportPresets ?? [])];
 const activePreset = () => allPresets().find((p) => p.id === settings.activePreset) ?? null;
 const currentExportSize = () => $("exportSize")?.value ?? settings.exportSize ?? "0";
-function applyPreset(id) {
+function applyPreset(id, { skipBrandKit = false } = {}) {
   const p = allPresets().find((x) => x.id === id);
   if (!p) return;
   settings.activePreset = id;
   settings.exportSize = p.size;
   settings.exportFormat = p.format;
   saveSettings();
+  // P5: a preset that *declares* brandKitId owns that reference (even "").
+  // Built-in presets have no such field and therefore keep the current kit.
+  if (!skipBrandKit && Object.prototype.hasOwnProperty.call(p, "brandKitId")) {
+    activateBrandKit(p.brandKitId, { skipPreset: true, silent: true });
+  }
   if ($("exportSize")) $("exportSize").value = p.size;
   if ($("exportFormat")) $("exportFormat").value = p.format;
   $("exportCustom")?.classList.add("hidden");
@@ -1899,7 +2804,14 @@ function applyPreset(id) {
 function saveCurrentPreset() {
   const list = settings.exportPresets ?? (settings.exportPresets = []);
   const name = `${t("preset.custom")} ${list.length + 1}`;
-  list.push({ id: `custom-${Date.now().toString(36)}`, name, size: currentExportSize(), format: exportFormat() });
+  // P5: the custom preset pins the kit that is active right now.
+  list.push({
+    id: `custom-${Date.now().toString(36)}`,
+    name,
+    size: currentExportSize(),
+    format: exportFormat(),
+    brandKitId: settings.activeBrandKit ?? "",
+  });
   saveSettings();
   refreshPresetUI();
   toast("ok", t("preset.saved", { name }));
@@ -1937,6 +2849,10 @@ function initPresetUI() {
 }
 
 // P1b: multi-size export (2K + original) reuses the current settings.
+// FG-⑩: the loop (and its guaranteed UI reset) lives in util.js as
+// exportMultiFlow so it can be regression-tested without a DOM; any
+// render/save exception lands in the catch below, and the flow's finally
+// clears the progress overlay and re-enables the export button.
 async function exportCurrentMulti() {
   if (!state.photos.length) return;
   const sizes = ["2048", "0"];
@@ -1945,17 +2861,24 @@ async function exportCurrentMulti() {
   const fmt = exportFormat();
   state.usedNames.clear();
   $("progressWrap").classList.remove("hidden");
-  let ok = 0;
-  for (let i = 0; i < sizes.length; i++) {
-    const cap = Number(sizes[i]) || 0;
-    const out = state.engine.render_with_overrides(state.photos[0].bytes, tpl, fmt, false, ojson, cap, settings.keepGps);
-    const name = uniqueName(state.lastRenderName.replace(/(\.[a-z0-9]+)$/i, `-${cap ? sizes[i] : "orig"}$1`));
-    if (await saveBytes(out, name, { dialog: false })) ok++;
-    $("progressBar").style.width = `${Math.round(((i + 1) / sizes.length) * 100)}%`;
+  try {
+    await exportMultiFlow({
+      sizes,
+      renderOne: (cap) => state.engine.render_with_overrides(state.photos[0].bytes, tpl, fmt, false, ojson, cap, settings.keepGps),
+      nameFor: (cap, sizeStr) => uniqueName(state.lastRenderName.replace(/(\.[a-z0-9]+)$/i, `-${cap ? sizeStr : "orig"}$1`)),
+      saveOne: (out, name) => saveBytes(out, name, { dialog: false }),
+      onProgress: (pct) => { $("progressBar").style.width = `${pct}%`; },
+      onDone: (ok) => { setStatus("ready", t("status.ready")); toast("ok", t("toast.multiDone", { n: ok })); },
+      onReset: () => {
+        $("progressWrap").classList.add("hidden");
+        $("progressBar").style.width = "0%";
+        $("exportBtn").disabled = false;
+      },
+    });
+  } catch (e) {
+    setStatus("error", t("err.render"));
+    toast("error", `${t("err.render")}: ${localizeEngineError(e)}`);
   }
-  setStatus("ready", t("status.ready"));
-  toast("ok", t("toast.multiDone", { n: ok }));
-  setTimeout(() => { $("progressWrap").classList.add("hidden"); $("progressBar").style.width = "0%"; }, 1000);
 }
 
 // P2: batch export naming (tokens + conflict policy), remembered in settings.
@@ -2000,21 +2923,23 @@ async function runBatchWithNaming() {
   const ojson = renderOverridesJson();
   const fmt = exportFormat();
   state.usedNames.clear();
+  ensureProgressCancel();
   $("progressWrap").classList.remove("hidden");
-  let ok = 0;
-  for (let i = 0; i < photos.length; i++) {
-    try {
-      const out = state.engine.render_with_overrides(photos[i].bytes, tpl, fmt, false, ojson, exportMaxEdge(), settings.keepGps);
-      const name = conflictName(buildExportName(tplStr, i), policy);
-      if (name && (await saveBytes(out, name, { dialog: false }))) ok++;
-    } catch (e) { toast("error", `${photos[i].name}: ${localizeEngineError(e)}`); }
-    $("progressBar").style.width = `${Math.round(((i + 1) / photos.length) * 100)}%`;
-    setStatus("busy", `${i + 1}/${photos.length}`);
-    await sleep(180);
-  }
-  setStatus("ready", t("status.ready"));
-  toast("ok", t("toast.batchDone", { n: ok }));
-  setTimeout(() => { $("progressWrap").classList.add("hidden"); $("progressBar").style.width = "0%"; }, 1000);
+  batchAbort = false;
+  const res = await runBatch(photos, async (photo, i) => {
+    const out = state.engine.render_with_overrides(photo.bytes, tpl, fmt, false, ojson, exportMaxEdge(), settings.keepGps);
+    const name = conflictName(buildExportName(tplStr, i), policy);
+    return name ? await saveBytes(out, name, { dialog: false }) : false;
+  }, {
+    shouldStop: () => batchAbort,
+    yieldMs: 180,
+    onError: (e, photo) => toast("error", `${photo.name}: ${localizeEngineError(e)}`),
+    onProgress: (done, total) => {
+      $("progressBar").style.width = `${Math.round((done / total) * 100)}%`;
+      setStatus("busy", `${done}/${total}`);
+    },
+  });
+  finishBatchProgress(res);
 }
 function updateNamePreview() {
   const box = $("namePreview");
@@ -2128,6 +3053,12 @@ function buildSavedTemplate(name) {
   // rendered from `infoBlock.lines`, so they have to be written back by hand.
   if (base.infoBlock?.lines && edits[INFO_BLOCK_KEY]) {
     base.infoBlock.lines = structuredClone(edits[INFO_BLOCK_KEY]);
+  }
+  // v1.6.0 P5: the same bake for info-block typography, otherwise a saved
+  // template loses the kit's default font/colour while the canvas showed it.
+  if (base.infoBlock) {
+    if (family) base.infoBlock.font = { ...(base.infoBlock.font ?? {}), family: [family] };
+    if (o.useColor && o.textColor) base.infoBlock.color = o.textColor;
   }
   const id = `user-${slugify(name)}-${Math.random().toString(36).slice(2, 6)}`;
   base.meta = { ...base.meta, id, name, author: base.meta.author ?? "user", license: "CC0-1.0", version: "0.1.0", minEngineVersion: "0.1.0" };
@@ -2261,8 +3192,23 @@ async function importTemplateFile(file) {
       json = new TextDecoder().decode(new Uint8Array(buf));
       JSON.parse(json);
     }
-    state.engine.validate_template(json);
     const obj = JSON.parse(json);
+    // P5: a template may carry a brand kit reference/snapshot. The engine does
+    // not accept the field (deny_unknown_fields), so validate without it first,
+    // then migrate the payload into the local kit store and keep only the id.
+    // Render always strips it; a kit whose bytes are missing renders without a logo.
+    const embeddedKit = obj.brandKit && typeof obj.brandKit === "object" ? obj.brandKit : null;
+    delete obj.brandKit;
+    state.engine.validate_template(JSON.stringify(obj));
+    if (embeddedKit) {
+      const kit = normalizeKit(embeddedKit, { index: state.brandKits.length + 1, label: "Kit" });
+      if (!state.brandKits.some((k) => k.id === kit.id)) {
+        state.brandKits.push({ ...kit, logo: false });
+        persistBrandKits();
+        renderBrandKitSettings();
+      }
+      obj.brandKit = { id: kit.id };
+    }
     // v1.5.0 audit: `meta.id` came straight out of the file and became a
     // localStorage key, a DOM id, a cache key and part of the thumbnail URL
     // path. Anything path-like or script-like in it was carried into all of them.
@@ -2325,9 +3271,15 @@ async function boot() {
     for (const f of state.userFonts) state.engine.add_font(f.family, new Uint8Array(f.bytes));
     state.userFonts.forEach((f) => state.loadedFonts.add(f.family));
   } catch { /* ignore */ }
+  // P5: kit metadata first, then the logo bytes their layers reference.
+  loadBrandKits();
+  await ensureBrandKitAssets();
 
-  state.templates = await (await fetch(BASE + "templates.json")).json();
-  state.layouts = await (await fetch(BASE + "layouts.json")).json();
+  // FG-⑩: deadline-bound the two manifest fetches. A stalled socket now
+  // rejects after 8s and boot fails fast through the caller's catch
+  // (setStatus error) instead of hanging on the spinner forever.
+  state.templates = await fetchJsonWithDeadline(BASE + "templates.json", { timeoutMs: FETCH_DEADLINE_MS });
+  state.layouts = await fetchJsonWithDeadline(BASE + "layouts.json", { timeoutMs: FETCH_DEADLINE_MS });
   try { state.userTemplates = JSON.parse(localStorage.getItem(LS.userTpl) ?? "[]"); } catch { state.userTemplates = []; }
   await loadBrandLibrary();
   state.templateId = state.templates[0]?.id ?? null;
@@ -2346,6 +3298,7 @@ async function boot() {
   showExif();
   updateBrandDetected();
   syncCanvasUI();
+  renderBrandKitSettings();
   showWall();
   setStatus("ready", t("status.ready"));
   window.__bootMs = Math.round(performance.now());
@@ -2471,7 +3424,122 @@ function switchMode(mode) {
     syncCardVisibility();
   });
   window.__fgEditor?.onModeChanged?.(mode);
+  if (mode !== "frame") window.__fgEditor?.setLayoutGuides?.(false);
   renderNow();
+  syncLayoutGuidesButton();
+}
+
+/* ------------------------------------------------------- P7 drop / paste */
+function isExternalFileDrag(dt) {
+  // Internal drags never carry "Files"; only OS file drags do. Returning false
+  // keeps their default behaviour (e.g. dragging selected text) untouched.
+  try { return !!dt && Array.from(dt.types ?? []).includes("Files"); } catch { return false; }
+}
+function stageImageEl() {
+  return $("canvasWrap")?.querySelector("img") ?? null;
+}
+/** Drop point normalized to the displayed stage/collage (0..1 each). */
+function dropPointAt(e) {
+  const img = stageImageEl();
+  if (!img) return null;
+  const r = img.getBoundingClientRect();
+  if (!(r.width > 1 && r.height > 1)) return null;
+  return {
+    x: Math.min(0.95, Math.max(0.05, (e.clientX - r.left) / r.width)),
+    y: Math.min(0.95, Math.max(0.05, (e.clientY - r.top) / r.height)),
+    rect: r,
+  };
+}
+function hideDropPreview() {
+  const el = $("dropPreview");
+  if (!el) return;
+  el.classList.add("hidden");
+  el.classList.remove("free", "replace");
+}
+function showDropPreview(e) {
+  const el = $("dropPreview");
+  const vp = $("viewport");
+  const img = stageImageEl();
+  if (!el || !vp || !img || state.view !== "editor") return;
+  const vr = vp.getBoundingClientRect();
+  const ir = img.getBoundingClientRect();
+  let w = 0;
+  let h = 0;
+  if (state.freeCollage) {
+    const pt = dropPointAt(e);
+    if (!pt) return;
+    w = Math.max(56, pt.rect.width * 0.4);
+    h = Math.max(56, w * (state.photos[0]?.ar ?? 0.75));
+    el.classList.add("free");
+    el.classList.remove("replace");
+    el.style.left = `${e.clientX - vr.left - w / 2}px`;
+    el.style.top = `${e.clientY - vr.top - h / 2}px`;
+  } else {
+    w = ir.width;
+    h = ir.height;
+    el.classList.add("replace");
+    el.classList.remove("free");
+    el.style.left = `${ir.left - vr.left}px`;
+    el.style.top = `${ir.top - vr.top}px`;
+  }
+  el.style.width = `${w}px`;
+  el.style.height = `${h}px`;
+  el.classList.remove("hidden");
+}
+function clipboardImageFiles(cd) {
+  if (!cd) return [];
+  const out = [];
+  for (const f of cd.files ?? []) if (/^image\//.test(f.type)) out.push(f);
+  if (out.length) return out;
+  for (const it of cd.items ?? []) {
+    if (it.kind === "file" && /^image\//.test(it.type || "")) {
+      const f = it.getAsFile();
+      if (f) out.push(f);
+    }
+  }
+  return out;
+}
+function wireCanvasDrop() {
+  const vp = $("viewport");
+  if (!vp) return;
+  const hover = (e) => {
+    if (!isExternalFileDrag(e.dataTransfer)) return;
+    e.preventDefault();
+    if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+    showDropPreview(e);
+  };
+  vp.addEventListener("dragenter", hover);
+  vp.addEventListener("dragover", hover);
+  vp.addEventListener("dragleave", (e) => {
+    if (!isExternalFileDrag(e.dataTransfer)) return;
+    const to = e.relatedTarget;
+    if (to instanceof Node && vp.contains(to)) return;
+    hideDropPreview();
+  });
+  vp.addEventListener("drop", async (e) => {
+    if (!isExternalFileDrag(e.dataTransfer)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    hideDropPreview();
+    const files = e.dataTransfer?.files;
+    if (!files?.length) return;
+    if (state.freeCollage) await acceptFiles(files, { append: true, point: dropPointAt(e) });
+    else await acceptFiles(files);
+  });
+  window.addEventListener("drop", hideDropPreview, true);
+  window.addEventListener("dragend", hideDropPreview, true);
+  window.addEventListener("blur", hideDropPreview);
+}
+function wirePaste() {
+  window.addEventListener("paste", async (e) => {
+    // Never hijack a paste that belongs to a form field or editable content.
+    if (compareTyping(document.activeElement)) return;
+    const files = clipboardImageFiles(e.clipboardData);
+    if (!files.length) return;
+    e.preventDefault();
+    await acceptFiles(files);
+    showEditor();
+  });
 }
 
 /* ------------------------------------------------------------------ wire */
@@ -2620,6 +3688,33 @@ function wire() {
     rebuildBrandViews();
   };
 
+  // P5 brand kit settings panel (metadata here, logo bytes in IndexedDB).
+  $("brandKitActive").onchange = (e) => activateBrandKit(e.target.value);
+  $("brandKitNew").onclick = () => createBrandKit();
+  $("brandKitDelete").onclick = () => deleteBrandKit(settings.activeBrandKit);
+  $("brandKitList").onclick = (e) => {
+    const btn = e.target.closest("[data-kit]");
+    if (btn) activateBrandKit(btn.dataset.kit);
+  };
+  $("brandKitName").onchange = (e) => updateBrandKit({ name: e.target.value });
+  $("brandKitLogoBtn").onclick = () => $("brandKitLogoFile").click();
+  $("brandKitLogoFile").onchange = async (e) => {
+    const f = e.target.files?.[0];
+    if (f) await setBrandKitLogo(f);
+    e.target.value = "";
+  };
+  $("brandKitLogoClear").onclick = () => clearBrandKitLogo();
+  $("brandKitWmOn").onchange = (e) => updateBrandKit({ watermark: { enabled: e.target.checked } });
+  $("brandKitWmText").oninput = (e) => updateBrandKit({ watermark: { text: e.target.value } }, { rerender: false });
+  $("brandKitWmText").onchange = () => renderBrandKitSettings();
+  $("brandKitWmPos").onchange = (e) => updateBrandKit({ watermark: { position: e.target.value } });
+  $("brandKitColorOn").onchange = (e) => updateBrandKit({
+    watermark: { color: e.target.checked ? $("brandKitColor").value : "auto" },
+  });
+  $("brandKitColor").oninput = (e) => updateBrandKit({ watermark: { color: e.target.value } }, { rerender: false });
+  $("brandKitFont").onchange = (e) => updateBrandKit({ textDefaults: { fontFamily: e.target.value } });
+  $("brandKitPreset").onchange = (e) => updateBrandKit({ exportPresetId: e.target.value });
+
   $("exportSize").onchange = (e) => { settings.exportSize = e.target.value; saveSettings(); syncCanvasUI(); };
   // Q10: re-render so the next export uses the selected container.
   $("exportFormat").onchange = (e) => { settings.exportFormat = e.target.value; saveSettings(); syncCanvasUI(); renderNow(); };
@@ -2642,6 +3737,11 @@ function wire() {
   };
 
   wireViewport();
+  wireCompare();
+  wireLayoutGuides();
+  wireCanvasDrop();
+  wirePaste();
+  wireTemplateCollections();
 
   document.getElementById("settingsBtn").onclick = openSettings;
   document.getElementById("settingsClose").onclick = closeSettings;
@@ -2683,6 +3783,8 @@ function wire() {
   document.addEventListener("keydown", (e) => {
     if ((e.ctrlKey || e.metaKey) && e.key === ",") { e.preventDefault(); openSettings(); return; }
     if (e.key === "Escape") {
+      if (!$("collectionDialog").classList.contains("hidden")) { e.preventDefault(); closeCollectionDialog(); return; }
+      if (!$("collectionPick").classList.contains("hidden")) { e.preventDefault(); closeCollectionPick(); return; }
       if (eyedropperOn) { setEyedropper(false); return; }
       closeLightbox(); closeSettings(); return;
     }
@@ -2716,7 +3818,9 @@ async function checkUpdates() {
   $("updateBox").classList.remove("hidden");
   $("updateBox").textContent = t("update.checking");
   try {
-    const rel = await (await fetch(`https://api.github.com/repos/${CC_REPO}/releases/latest`)).json();
+    // FG-⑩: deadline-bound (8s). A stalled API call now rejects and walks the
+    // existing catch → "update.fail" instead of staying on "checking" forever.
+    const rel = await fetchJsonWithDeadline(`https://api.github.com/repos/${CC_REPO}/releases/latest`, { timeoutMs: FETCH_DEADLINE_MS });
     $("updateBox").innerHTML = `${t("update.latest", { v: escapeHtml(rel.tag_name) })} · <a href="${escapeHtml(rel.html_url)}" target="_blank" rel="noreferrer">${t("update.view")}</a>`;
   } catch {
     $("updateBox").textContent = t("update.fail");
@@ -2878,6 +3982,7 @@ function openSettings() {
   document.getElementById("setChannel").value = settings.channel ?? "stable";
   document.getElementById("desktopSection").classList.toggle("hidden", !IS_TAURI);
   document.getElementById("aboutVersion").textContent = t("settings.version", { v: APP_VERSION });
+  renderBrandKitSettings();
   storageUsed().then((v) => {
     document.getElementById("storageInfo").textContent = t("settings.storage", { v });
   });
@@ -2903,12 +4008,22 @@ async function clearScope(name) {
     if (name === "assets") {
       await idbDelete("assets", "logo");
       await idbDelete("assets", "background");
+      // P5: kit logos live in the same store; clear them and flip the flags so
+      // no kit keeps pointing at bytes that no longer exist.
+      for (const kit of state.brandKits) {
+        await idbDelete("assets", kitLogoStoreKey(kit.id));
+        delete state.customAssets[kitAsset(kit.id)];
+        kit.logo = false;
+      }
+      state.brandKitLogos.clear();
+      persistBrandKits();
       const db = await idb();
       await new Promise((res) => { const tx = db.transaction("fonts", "readwrite"); tx.objectStore("fonts").clear(); tx.oncomplete = res; });
       delete state.customAssets["@user/logo"];
       delete state.customAssets["@user/background"];
       state.userFonts = [];
       updateTweakUI();
+      renderBrandKitSettings();
     }
     if (name === "cache") {
       const keys = await caches.keys();
@@ -2934,7 +4049,7 @@ async function clearScope(name) {
 
 // Debug hook for perf/automation.
 window.__fg = {
-  state, renderNow, fitStage, showWall, showEditor, useTemplate, buildWall, toast, t,
+  state, settings, renderNow, fitStage, showWall, showEditor, useTemplate, buildWall, toast, t,
   currentTemplateObject, effectiveTemplateJson, buildOverridesJson,
   // v1.4.0: which built-in faces reached the engine (see ensureBuiltinAssets).
   registeredBuiltinAssets: () => [...registeredBuiltinAssets].sort(),
@@ -2945,6 +4060,7 @@ window.__fg = {
   // inside groups and the info block, so a saved template rendered differently
   // from the canvas it was saved from; the E2E audit asserts the round trip.
   buildSavedTemplate,
+  importTemplateFile,
   setLayerEdits,
   getLayerEdits,
   addUserTemplate: (obj) => {
@@ -2961,6 +4077,12 @@ window.__fg = {
   updateFreeSpec,
   freeSpecDefault,
   recentIds,
+  // P4: favorites/collections are ordered template-id references, no JSON copies.
+  reloadTemplateLibrary,
+  setTemplateCategory: (id) => { activeCat = id; normalizeTemplateCat(); buildWall(); buildTemplatePicker(); },
+  templateFavorites: () => [...templateFavorites],
+  templateCollections: () => templateCollections.map((c) => ({ id: c.id, name: c.name, ids: [...c.ids] })),
+  activeCollectionId: () => activeCollection,
   fujiRows,
   templateCategory,
   setSideTab,
@@ -2994,4 +4116,19 @@ window.__fg = {
   loadHeifModule,
   warmFonts: warmEngineFonts,
   warmFontsStatus,
+  // P5: brand kit probes. E2E drives the real settings panel; these expose the
+  // resolved slots so assertions do not have to re-implement the matrix.
+  brandKits: () => state.brandKits.map((k) => describeKit(k)),
+  activeBrandKit: () => (activeBrandKit() ? describeKit(activeBrandKit()) : null),
+  activateBrandKit,
+  createBrandKit,
+  updateBrandKit,
+  deleteBrandKit,
+  setBrandKitLogo,
+  clearBrandKitLogo,
+  brandKitResolution: () => {
+    const tpl = currentTemplateObject() ? structuredClone(currentTemplateObject()) : {};
+    const kit = effectiveBrandKit(tpl);
+    return { kit: kit ? describeKit(kit) : null, ...resolveBrandSlot({ kit, template: tpl, settings }) };
+  },
 };

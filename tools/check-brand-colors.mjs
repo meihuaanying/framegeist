@@ -3,6 +3,17 @@
 // monochrome). Uses a minimal PNG decoder (resvg output is 8-bit RGBA/RGB,
 // non-interlaced) so the gate has zero runtime dependencies.
 //
+// v1.6.0 tight-canvas contract: series/game faces are now rendered from an SVG whose
+// viewBox is the measured ink box, so canvas == ink (padX/padY <= 1px). The engine
+// scales a badge by size.height * photo_h and derives width from the canvas aspect,
+// so any canvas padding would shrink the visible mark. The gate asserts the tight
+// canvas for every face (-light/-mono/-accent included), one shared geometry per badge
+// (the contrast fallback may swap faces), the 96px thumbs against the same box, and a
+// byte-exact templates/assets -> web/ mirror. Templates pair size.height with the same
+// minHeight (oldSize * oldInkH / 512) so the visible ink height stays locked.
+// Total checks: 373 (v1.4.0's 277 + 96 tight-canvas / variant-geometry / thumb / byte-mirror
+// assertions; the two pre-v1.1.0 orphan canon-rf-l thumbs are reported, not gated).
+//
 // Usage: node tools/check-brand-colors.mjs
 import { readFileSync, existsSync, readdirSync } from "node:fs";
 import { inflateSync } from "node:zlib";
@@ -292,6 +303,96 @@ for (const group of ["series", "game"]) {
       `padX=${padX[0]}/${padX[1]} padY=${padY[0]}/${padY[1]} tol=${CENTRE_TOLERANCE_PX}`,
     );
   }
+}
+
+// v1.6.0 tight-canvas contract: series/game faces are rendered from an SVG whose
+// viewBox is the measured ink box, so the PNG canvas IS the ink box (a <=1px
+// antialiasing edge is allowed). The engine sizes a badge by `size.height * photo_h`
+// and derives width from the canvas aspect, so transparent canvas padding silently
+// shrinks the visible mark (the v1.4.0 assets carried 0.22-0.59 of their height as
+// padding). Templates pair size.height = oldSize * oldInkH / 512 with the same
+// minHeight, which pins the visible ink height; this gate keeps the canvas tight for
+// every face, requires all faces of one badge to share one geometry (the contrast
+// fallback swaps faces at render time), checks the 96px thumbs against the same box,
+// and byte-compares the templates/assets -> web/ mirror.
+const BADGE_PAD_MAX = 1;
+const BADGE_GROUPS = ["series", "game"];
+const orphanThumbs = [];
+for (const group of BADGE_GROUPS) {
+  const dir = `templates/assets/${group}`;
+  const tight = new Map();
+  for (const file of readdirSync(dir).filter((f) => f.endsWith(".png")).sort()) {
+    const name = file.replace(/\.png$/, "");
+    const stats = pixelStats(decodePng(readFileSync(`${dir}/${file}`)));
+    tight.set(name, stats);
+    const pads = [...(stats.padX ?? []), ...(stats.padY ?? [])];
+    check(
+      `${group} ${name}: canvas equals ink box`,
+      stats.ink != null && pads.length === 4 && pads.every((p) => p <= BADGE_PAD_MAX),
+      `canvas=${stats.width}x${stats.height} ink=${stats.ink ? `${stats.ink.w}x${stats.ink.h}` : "none"} padX=${stats.padX} padY=${stats.padY} max=${BADGE_PAD_MAX}`,
+    );
+  }
+  // One geometry per badge: base/-light/-mono/-accent must match exactly, otherwise
+  // render.rs pick_badge_face can move or resize the mark when it swaps faces.
+  const bySlug = new Map();
+  for (const [name, stats] of tight) {
+    const slug = name.replace(/-(light|mono|accent)$/, "");
+    if (!bySlug.has(slug)) bySlug.set(slug, []);
+    bySlug.get(slug).push({ name, stats });
+  }
+  for (const [slug, faces] of bySlug) {
+    const ref = faces.find((f) => f.name === slug)?.stats ?? faces[0].stats;
+    const geometry = (s) => JSON.stringify([s.width, s.height, s.ink, s.padX, s.padY]);
+    check(
+      `${group} ${slug}: every face shares one canvas/ink geometry`,
+      faces.every((f) => geometry(f.stats) === geometry(ref)),
+      faces.map((f) => `${f.name}=${f.stats.width}x${f.stats.height}`).join(" "),
+    );
+  }
+  // Thumbs follow the same box at height 96. Orphan thumbs left over from before the
+  // slug set shrank (canon-rf-l) have no main face and no render path: report, do not gate.
+  for (const file of readdirSync(`${dir}/thumbs`).filter((f) => f.endsWith(".png")).sort()) {
+    const name = file.replace(/\.png$/, "");
+    if (!tight.has(name)) {
+      orphanThumbs.push(`${group}/thumbs/${file}`);
+      continue;
+    }
+    const stats = pixelStats(decodePng(readFileSync(`${dir}/thumbs/${file}`)));
+    const pads = [...(stats.padX ?? []), ...(stats.padY ?? [])];
+    check(
+      `${group} thumbs ${name}: canvas equals ink box`,
+      stats.ink != null && pads.length === 4 && pads.every((p) => p <= BADGE_PAD_MAX),
+      `canvas=${stats.width}x${stats.height} ink=${stats.ink ? `${stats.ink.w}x${stats.ink.h}` : "none"} padX=${stats.padX} padY=${stats.padY}`,
+    );
+  }
+}
+// Byte-level mirror: the browser loads web/<kind>/... directly. v1.4.0 had drifted
+// (web/series/nikon-s.png was still the generated S, not the official S-Line), so a
+// name-only mirror is not enough for the badge faces and thumbs.
+for (const group of BADGE_GROUPS) {
+  const rels = new Set();
+  for (const sub of ["", "thumbs/"]) {
+    for (const side of [`templates/assets/${group}`, `web/${group}`]) {
+      try {
+        for (const f of readdirSync(`${side}/${sub}`)) if (f.endsWith(".png")) rels.add(`${sub}${f}`);
+      } catch {}
+    }
+  }
+  const mismatch = [];
+  for (const rel of [...rels].sort()) {
+    const a = `templates/assets/${group}/${rel}`;
+    const b = `web/${group}/${rel}`;
+    if (!existsSync(a) || !existsSync(b)) mismatch.push(`${rel}:missing`);
+    else if (!readFileSync(a).equals(readFileSync(b))) mismatch.push(`${rel}:bytes`);
+  }
+  check(
+    `mirror ${group}: web bytes equal templates/assets (faces + thumbs)`,
+    mismatch.length === 0,
+    mismatch.slice(0, 4).join(","),
+  );
+}
+if (orphanThumbs.length) {
+  console.log(`brand color gate: skipped ${orphanThumbs.length} orphan thumbs without a main face: ${orphanThumbs.join(", ")}`);
 }
 
 // v1.3.0 accent contract: an accent face is a *pure recolour* of the base face — same

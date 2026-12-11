@@ -32,8 +32,9 @@
       "id": "game-mark",
       "asset": "@builtin/game/genshin",
       "size": {
-        "height": 0.06
+        "height": 0.016523
       },
+      "minHeight": 0.016523,
       "anchor": "top-left",
       "offset": {
         "x": 0.03,

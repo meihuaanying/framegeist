@@ -29,8 +29,9 @@
       "id": "series-mark",
       "asset": "@builtin/series/sigma-art",
       "size": {
-        "height": 0.06
+        "height": 0.01793
       },
+      "minHeight": 0.01793,
       "anchor": "bottom-right",
       "offset": {
         "x": -0.025,

@@ -32,8 +32,9 @@
       "id": "game-mark",
       "asset": "@builtin/game/wwmeet",
       "size": {
-        "height": 0.065
+        "height": 0.038467
       },
+      "minHeight": 0.038467,
       "anchor": "top-center",
       "offset": {
         "x": 0,

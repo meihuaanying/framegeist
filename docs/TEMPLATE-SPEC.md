@@ -439,6 +439,36 @@
 
 **识别框**：`framegeist boxes` 输出 `id: "info-block"` 的盒，`children` 为每行小盒，可直接用于排版几何断言。
 
+### 4.8 品牌包引用 `brandKit`（P5 / v1.6.0，宿主侧）
+
+模板可携带一个可选的品牌包引用/快照。**引擎不解析该字段**（`Template` 为 `deny_unknown_fields`，宿主在渲染前剥除），只有 Web/桌面宿主会把它解析成普通图层：
+
+```json
+{
+  "meta": { "id": "my-brand-template", "...": "..." },
+  "canvas": { "mode": "extend", "padding": { "bottom": 0.12 } },
+  "brandKit": {
+    "id": "bk-studio",
+    "name": "Studio",
+    "logo": true,
+    "watermark": { "enabled": true, "text": "© {year} Studio", "position": "bottom-right", "color": "auto", "opacity": 0.9 },
+    "textDefaults": { "fontFamily": "Inter", "textColor": "#111111", "useColor": true },
+    "exportPresetId": "wechat-2k"
+  },
+  "layers": []
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `id` | `^bk-[a-z0-9-]{1,48}$`；品牌包元数据存 `fg-brand-kits-v1`，Logo 字节存 IndexedDB（`fg-assets-v1/assets` 的 `brandkit:<id>`） |
+| `logo` | 是否用本机 Logo 替换模板徽标层；`@user/brand-kit/<id>` 资源由宿主注册 |
+| `watermark` | 品牌包水印**覆盖**模板水印层（`id` 以 `watermark` 开头的 `text` 层）；`{year}` 在应用时替换，其余 `{key}` 走引擎 `fmt()` |
+| `textDefaults` | 填空优先级：单模板手动 tweak > 品牌包 > 应用设置 |
+| `exportPresetId` | 激活品牌包时一并套用的导出预设 |
+
+受限：`brandKit` 不随模板分发（Logo 字节永不出本机），跨设备导入时只会迁移文本类字段；宿主在 `effectiveTemplateJson()` 中剥除该字段并生成普通 `text`/`image` 层，CLI 直接渲染带 `brandKit` 的模板会因未知字段被拒绝（预期）。
+
 ## 8. 品牌/镜头/系列映射（v0.2.0+）
 
 `exif.lens_series`（v0.3.0）：由 LensModel 推断系列徽章 slug（`sony-gm / canon-l / nikon-s / sigma-art / sigma-dgdn / hasselblad-xcd / fujifilm-xf`），模板可引用 `@builtin/series/{exif.lens_series}`，无匹配留白。

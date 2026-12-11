@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::exif::ExifInfo;
 use crate::render::{CanvasGeometry, RenderOptions};
-use crate::template::{Anchor, Layer, Template, TemplateOverrides};
+use crate::template::{Anchor, CanvasMode, Layer, Template, TemplateOverrides};
 use crate::text_shape::Shaper;
 
 #[derive(Debug, Clone, Serialize)]
@@ -134,15 +134,117 @@ pub fn layer_boxes_frame_json(
     if let Some(map) = opts.overrides.as_ref().and_then(|o| o.exif.as_ref()) {
         info.apply_overrides(map);
     }
-    let (frame, boxes) = layer_boxes_in_frame(template, &info, &rgba, opts)?;
-    serde_json::to_string(&BoxesFrame { frame, boxes })
-        .map_err(|e| crate::Error::TemplateJson(e.to_string()))
+    let (frame, boxes, zones) = layer_boxes_in_frame(template, &info, &rgba, opts)?;
+    serde_json::to_string(&BoxesFrame {
+        frame,
+        boxes,
+        zones,
+    })
+    .map_err(|e| crate::Error::TemplateJson(e.to_string()))
 }
 
 #[derive(Serialize)]
 struct BoxesFrame {
     frame: (u32, u32),
     boxes: Vec<LayerBox>,
+    /// Read-only layout regions in final frame pixels: the photo rectangle and
+    /// the whitespace bands created by `canvas.mode: "extend"`. The renderer
+    /// never consumes these; they exist for editors/overlays.
+    zones: Vec<Zone>,
+}
+
+/// One read-only geometry region of the displayed frame.
+#[derive(Debug, Serialize)]
+struct Zone {
+    id: &'static str,
+    kind: &'static str,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+}
+
+/// Frame size, editor boxes and read-only zones for one decoded photo.
+type FrameLayout = ((u32, u32), Vec<LayerBox>, Vec<Zone>);
+
+/// Photo + whitespace regions for the displayed frame.
+///
+/// `extend` mirrors the renderer's padding bands: the base canvas (photo plus
+/// padding) is centered in the displayed frame when aspect expansion grows it,
+/// so the photo sits at `((cw - geo.width) / 2 + pad_left, ...)`. The
+/// canvas-minus-photo difference is emitted as up to four bands (top
+/// full-width, then left/right beside the photo, then bottom full-width).
+/// Bands with zero extent are omitted. `overlay`/`cover` have no whitespace:
+/// the photo covers the whole frame.
+fn zones_for(geo: &CanvasGeometry, cw: u32, ch: u32, mode: CanvasMode) -> Vec<Zone> {
+    // render::expand_to_aspect centers the base canvas in the expanded frame.
+    let ox = cw.saturating_sub(geo.width) / 2;
+    let oy = ch.saturating_sub(geo.height) / 2;
+    let photo_x = ox.saturating_add(geo.pad_left);
+    let photo_y = oy.saturating_add(geo.pad_top);
+    let photo = Zone {
+        id: "photo",
+        kind: "photo",
+        x: photo_x,
+        y: photo_y,
+        w: geo.photo_w,
+        h: geo.photo_h,
+    };
+    if mode != CanvasMode::Extend {
+        return vec![Zone {
+            x: 0,
+            y: 0,
+            w: cw,
+            h: ch,
+            ..photo
+        }];
+    }
+    let mut zones = vec![photo];
+    if photo_y > 0 {
+        zones.push(Zone {
+            id: "whitespace-top",
+            kind: "whitespace",
+            x: 0,
+            y: 0,
+            w: cw,
+            h: photo_y,
+        });
+    }
+    if photo_x > 0 {
+        zones.push(Zone {
+            id: "whitespace-left",
+            kind: "whitespace",
+            x: 0,
+            y: photo_y,
+            w: photo_x,
+            h: geo.photo_h,
+        });
+    }
+    let right_x = photo_x.saturating_add(geo.photo_w);
+    let right_w = cw.saturating_sub(right_x);
+    if right_w > 0 {
+        zones.push(Zone {
+            id: "whitespace-right",
+            kind: "whitespace",
+            x: right_x,
+            y: photo_y,
+            w: right_w,
+            h: geo.photo_h,
+        });
+    }
+    let bottom_y = photo_y.saturating_add(geo.photo_h);
+    let bottom_h = ch.saturating_sub(bottom_y);
+    if bottom_h > 0 {
+        zones.push(Zone {
+            id: "whitespace-bottom",
+            kind: "whitespace",
+            x: 0,
+            y: bottom_y,
+            w: cw,
+            h: bottom_h,
+        });
+    }
+    zones
 }
 
 /// Compute editor boxes for a decoded photo + template + overrides.
@@ -152,7 +254,7 @@ pub fn layer_boxes_json(
     rgba: &RgbaImage,
     opts: &RenderOptions,
 ) -> Result<String, crate::Error> {
-    let (_, boxes) = layer_boxes_in_frame(template, info, rgba, opts)?;
+    let (_, boxes, _) = layer_boxes_in_frame(template, info, rgba, opts)?;
     serde_json::to_string(&boxes).map_err(|e| crate::Error::TemplateJson(e.to_string()))
 }
 
@@ -162,10 +264,11 @@ fn layer_boxes_in_frame(
     info: &ExifInfo,
     rgba: &RgbaImage,
     opts: &RenderOptions,
-) -> Result<((u32, u32), Vec<LayerBox>), crate::Error> {
+) -> Result<FrameLayout, crate::Error> {
     let overrides = opts.overrides.as_ref();
     let geo = crate::render::compute_geometry(template, rgba, overrides);
     let (cw, ch) = canvas_frame(&geo, overrides);
+    let zones = zones_for(&geo, cw, ch, template.canvas.mode);
     let fonts = match &opts.fonts {
         Some(book) => book.clone(),
         None => match &opts.assets_dir {
@@ -233,7 +336,7 @@ fn layer_boxes_in_frame(
             });
         }
     }
-    Ok(((cw, ch), boxes))
+    Ok(((cw, ch), boxes, zones))
 }
 
 #[allow(clippy::too_many_arguments)]

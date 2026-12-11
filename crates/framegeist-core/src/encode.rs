@@ -1,36 +1,94 @@
-use image::{DynamicImage, ExtendedColorType, ImageEncoder, ImageFormat, RgbaImage};
+use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use std::io::Cursor;
 
 use crate::{Error, Result};
 
 /// Encode RGBA pixels as JPEG with quality 100 and 4:4:4 chroma (PRD B1).
+///
+/// P2 encode-mem (FG-④): the pixels are borrowed as `&[u8]` and the alpha
+/// channel is dropped into a single `Vec<u8>` RGB buffer. The previous
+/// implementation cloned the whole frame twice
+/// (`DynamicImage::ImageRgba8(img.clone()).to_rgb8()` = one RGBA clone plus
+/// one RGB image); now the only large allocation is the RGB buffer. The
+/// drop matches image 0.25's `subpixel_cast_rgba_to_rgb` (identity on
+/// R/G/B), so the encoded bytes are unchanged.
 pub fn encode_jpeg_quality100(img: &RgbaImage) -> Result<Vec<u8>> {
-    let rgb = DynamicImage::ImageRgba8(img.clone()).to_rgb8();
-    let (w, h) = (rgb.width(), rgb.height());
+    let (w, h) = img.dimensions();
     if w > u16::MAX as u32 || h > u16::MAX as u32 {
         return Err(Error::Encode(format!(
             "image dimension {w}x{h} exceeds JPEG 65535px edge limit"
         )));
     }
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in img.as_raw().as_chunks::<4>().0 {
+        rgb.extend_from_slice(&px[..3]);
+    }
+    encode_rgb_quality100(rgb, w, h)
+}
+
+/// Encode RGBA pixels as JPEG with quality 100 after flattening
+/// semi-transparent pixels over white — fused into the same single pass
+/// that builds the RGB buffer.
+///
+/// Equivalent to `encode_jpeg_quality100(&flatten_over_white(img))` but
+/// without the intermediate full-frame RGBA copy: peak extra memory drops
+/// from ~11 bytes/px (flat RGBA clone + DynamicImage clone + RGB) to
+/// ~3 bytes/px + JPEG output. The per-channel math mirrors
+/// `flatten_over_white` exactly (f64, `as u8` truncation), so the JPEG
+/// bytes are identical (asserted by the encode-mem tests in render.rs).
+pub fn encode_jpeg_quality100_flat_over_white(img: &RgbaImage) -> Result<Vec<u8>> {
+    let (w, h) = img.dimensions();
+    if w > u16::MAX as u32 || h > u16::MAX as u32 {
+        return Err(Error::Encode(format!(
+            "image dimension {w}x{h} exceeds JPEG 65535px edge limit"
+        )));
+    }
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for px in img.as_raw().as_chunks::<4>().0 {
+        let a = px[3];
+        if a < 255 {
+            let af = a as f64 / 255.0;
+            let inv = 1.0 - af;
+            rgb.push((px[0] as f64 * af + 255.0 * inv) as u8);
+            rgb.push((px[1] as f64 * af + 255.0 * inv) as u8);
+            rgb.push((px[2] as f64 * af + 255.0 * inv) as u8);
+        } else {
+            rgb.extend_from_slice(&px[..3]);
+        }
+    }
+    encode_rgb_quality100(rgb, w, h)
+}
+
+/// JPEG-encode an owned RGB buffer (quality 100, 4:4:4), shared by both
+/// RGBA entry points above (dimension checks happen before the RGB buffer
+/// is built).
+fn encode_rgb_quality100(rgb: Vec<u8>, w: u32, h: u32) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut encoder = jpeg_encoder::Encoder::new(&mut out, 100);
     encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
     encoder
-        .encode(
-            rgb.as_raw(),
-            w as u16,
-            h as u16,
-            jpeg_encoder::ColorType::Rgb,
-        )
+        .encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
         .map_err(|e| Error::Encode(e.to_string()))?;
     Ok(out)
 }
 
 /// Encode RGBA pixels as lossless PNG (PRD B1).
+///
+/// P2 encode-mem (FG-④): encodes the borrowed `&[u8]` pixels directly via
+/// `PngEncoder::write_image` instead of cloning the frame into a
+/// `DynamicImage` first. `DynamicImage::write_to(.., Png)` reaches the same
+/// `PngEncoder::new` with the same bytes and
+/// `ExtendedColorType::Rgba8` (image 0.25 applies no conversion for
+/// ImageRgba8), so the PNG bytes are identical and the clone is gone.
 pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    DynamicImage::ImageRgba8(img.clone())
-        .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            ExtendedColorType::Rgba8,
+        )
         .map_err(Error::from)?;
     Ok(out)
 }

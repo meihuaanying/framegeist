@@ -29,8 +29,9 @@
       "id": "series-mark",
       "asset": "@builtin/series/nikon-s",
       "size": {
-        "height": 0.06
+        "height": 0.013008
       },
+      "minHeight": 0.013008,
       "anchor": "bottom-right",
       "offset": {
         "x": -0.025,

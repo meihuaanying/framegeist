@@ -1,6 +1,7 @@
 // Smoke test: WASM engine renders identically to the CLI (PRD N2 mini-gate).
 // Usage: node tools/wasm-smoke.mjs
 import { readFile, readdir, rm, writeFile, stat } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -27,11 +28,40 @@ await init(wasmBytes);
 
 const engine = new Engine(fontNames, fontList);
 
+// night9 quad-parity: the quad-set templates carry a brand-badge layer
+// (`@builtin/brand/{exif.brand_slug}`), which the CLI resolves from the disk
+// assets tree. The WASM engine has no filesystem — mirror web/app.js
+// ensureBuiltinAssets and register the 4 brand faces for the fixture's
+// slugs, or the badge renders as a blank slot and byte-identity is
+// impossible (observed: 2060/2704 B smaller outputs without this).
+{
+  const exif = JSON.parse(engine.probe_exif(new Uint8Array(photo)));
+  const slugs = new Set([exif.brand_slug, exif.lens_slug].filter(Boolean));
+  const variants = ["", "-light", "-mono", "-accent"];
+  for (const slug of slugs) {
+    for (const v of variants) {
+      const p = join(ROOT, "web/brand", `${slug}${v}.png`);
+      if (existsSync(p)) engine.register_asset(`@builtin/brand/${slug}${v}`, new Uint8Array(await readFile(p)));
+    }
+  }
+}
+
 const fixtureDir = join(ROOT, "crates/framegeist-cli/tests/fixtures");
-const templateIds = ["classic-white-bottom-param", "polaroid-caption", "minimal-corner-iso"];
+// night9 quad-parity: the smoke gate also covers the two quad-set frame
+// templates (whitespace-text + brand-badge/CJK fallback path). They live in
+// the main template library, so resolution falls back to templates/<id>.json.
+const templateIds = [
+  "classic-white-bottom-param",
+  "polaroid-caption",
+  "minimal-corner-iso",
+  "minimal-letterbox",
+  "art-vermilion-seal",
+];
 let failures = 0;
 for (const id of templateIds) {
-  const fixturePath = join(fixtureDir, `${id}.json`);
+  const fixturePath = existsSync(join(fixtureDir, `${id}.json`))
+    ? join(fixtureDir, `${id}.json`)
+    : join(ROOT, "templates", `${id}.json`);
   const tpl = await readFile(fixturePath, "utf8");
   const out = engine.render(photo, tpl, "jpeg", false);
   const outBytes = Buffer.from(out);

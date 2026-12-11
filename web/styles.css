@@ -547,6 +547,70 @@ html[data-theme="dark"] .brand-strip img { filter: invert(1); }
   -webkit-user-drag: none; user-select: none;
 }
 .canvas-wrap img.shown { opacity: 1; }
+/* P8: temporary "original photo" overlay. It mirrors #canvasWrap's transform so
+   it stays aligned while zooming/panning, and never intercepts input. */
+.compare-overlay {
+  position: absolute; left: 0; top: 0;
+  transform-origin: 0 0;
+  pointer-events: none; z-index: 6;
+}
+.compare-overlay img {
+  position: absolute; display: block;
+  max-width: none; max-height: none;
+  object-fit: cover; background: #0b0b0f;
+  border-radius: 4px;
+  box-shadow: 0 24px 60px -24px rgba(0,0,0,.55);
+  -webkit-user-drag: none; user-select: none;
+}
+/* P6: read-only layout zones. Rendered in the same local coordinates as the
+   selection overlay, below it and above the stage; never takes pointer input
+   except for the warning badge itself. */
+.layout-guides {
+  position: absolute; inset: 0;
+  z-index: 4; pointer-events: none;
+}
+.layout-zone {
+  position: absolute; box-sizing: border-box;
+}
+.layout-zone.whitespace {
+  background: color-mix(in srgb, var(--accent-a) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-a) 52%, transparent);
+}
+.layout-zone.photo {
+  border: 2px dashed color-mix(in srgb, var(--accent-a) 85%, #fff);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--accent-a) 5%, transparent);
+  box-shadow: 0 0 0 1px rgba(255,255,255,.35) inset;
+}
+.layout-info-block {
+  position: absolute; box-sizing: border-box;
+  border: 1px solid color-mix(in srgb, var(--ok) 70%, #fff);
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--ok) 10%, transparent);
+}
+.layout-warn {
+  position: absolute; z-index: 2; pointer-events: auto;
+  width: 22px; height: 22px; padding: 0;
+  display: grid; place-items: center;
+  border: 1px solid color-mix(in srgb, var(--danger) 70%, var(--border));
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--danger) 18%, var(--bg-elev));
+  color: var(--danger); font-size: 13px; line-height: 1;
+  cursor: pointer;
+}
+/* P7: drop-point preview. Sits above the stage but never takes pointer input; the
+   free-collage variant outlines where the inserted photo will land. */
+.drop-preview {
+  position: absolute; pointer-events: none; z-index: 7;
+  border: 2px dashed color-mix(in srgb, var(--accent-a) 72%, #fff);
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--accent-a) 14%, transparent);
+  box-shadow: 0 0 0 1px rgba(255,255,255,.35) inset;
+}
+.drop-preview.replace {
+  border-style: solid;
+  background: color-mix(in srgb, var(--accent-a) 9%, transparent);
+}
 .stage .placeholder, .viewport .placeholder {
   position: absolute; inset: 0; display: grid; place-items: center;
   color: var(--text-faint); font-size: 13.5px; pointer-events: none;
@@ -625,7 +689,7 @@ html[data-theme="dark"] .brand-strip img { filter: invert(1); }
 
 /* thumb magnifier */
 .thumb .zoom {
-  position: absolute; top: 6px; right: 6px;
+  position: absolute; top: 6px; right: 40px;
   width: 28px; height: 28px; border-radius: 8px;
   border: 0; background: rgba(0,0,0,.55); color: #fff; cursor: pointer;
   opacity: 0; transform: translateY(-4px);
@@ -634,6 +698,18 @@ html[data-theme="dark"] .brand-strip img { filter: invert(1); }
 }
 .thumb:hover .zoom, .thumb:focus-within .zoom { opacity: 1; transform: none; }
 .thumb .zoom:hover { background: rgba(0,0,0,.75); }
+/* P4: template favorite star (visible on touch, full on hover) */
+.thumb .fav {
+  position: absolute; top: 6px; right: 6px;
+  width: 28px; height: 28px; border-radius: 8px;
+  border: 0; background: rgba(0,0,0,.48); color: #fff; cursor: pointer;
+  opacity: .72; transition: opacity var(--t-base) var(--ease), background var(--t-base), transform var(--t-base) var(--ease);
+  backdrop-filter: blur(6px); font-size: 14px; line-height: 1; z-index: 2;
+}
+.thumb .fav:hover, .thumb:hover .fav, .thumb:focus-within .fav { opacity: 1; background: rgba(0,0,0,.78); }
+.thumb .fav.on { color: #ffd166; opacity: 1; background: rgba(0,0,0,.76); }
+.thumb .fav.on:hover { transform: scale(1.06); }
+
 
 /* ---------- settings ---------- */
 .settings-panel {
@@ -650,6 +726,40 @@ html[data-theme="dark"] .brand-strip img { filter: invert(1); }
 .settings-body .row { justify-content: space-between; }
 .settings-body .btn-row { grid-template-columns: 1fr 1fr; }
 
+/* P5 brand kits: list + inline editor. Tokens only, no new palette. */
+.brand-kit-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.brand-kit-item {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--bg-soft); color: var(--text); font-size: var(--fs-sm);
+  text-align: left; cursor: pointer;
+  transition: border-color var(--t-base) var(--ease), background var(--t-base);
+}
+.brand-kit-item:hover { border-color: var(--border-strong); }
+.brand-kit-item.on { border-color: var(--accent-a); }
+.brand-kit-item b { font-weight: 600; }
+.brand-kit-dot {
+  flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%;
+  background: var(--text-faint);
+}
+.brand-kit-item.on .brand-kit-dot { background: var(--accent-a); }
+.brand-kit-badges {
+  margin-left: auto; font-size: var(--fs-xs); color: var(--text-muted);
+  font-family: var(--font-mono);
+}
+.brand-kit-empty { margin: 4px 0; font-size: var(--fs-sm); }
+.brand-kit-editor {
+  margin-top: 8px; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: var(--radius-md);
+  background: var(--bg-soft);
+}
+.brand-kit-editor .field { margin-bottom: 10px; }
+.brand-kit-editor input[type="text"] { width: 100%; }
+.brand-kit-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.brand-kit-row .btn { width: auto; flex: 0 0 auto; }
+.brand-kit-row .muted { flex: 1 1 80px; min-width: 80px; font-size: var(--fs-xs); }
+.brand-kit-editor .btn-row { grid-template-columns: minmax(0, 1fr); }
+
 /* ---------- template wall (v0.4.0 first screen) ---------- */
 .wall {
   height: calc(100vh - 56px);
@@ -658,7 +768,7 @@ html[data-theme="dark"] .brand-strip img { filter: invert(1); }
   scrollbar-width: thin; scrollbar-color: var(--scroll) transparent;
 }
 .wall-main { max-width: 1520px; margin: 0 auto; }
-.wall-head { display: flex; align-items: center; gap: 14px; margin-bottom: 16px; }
+.wall-head { display: flex; align-items: center; gap: 14px; margin-bottom: 16px; flex-wrap: wrap; }
 .wall-head h2 {
   margin: 0; font-family: var(--font-display); font-size: var(--fs-2xl);
   font-weight: 600; letter-spacing: -0.02em; white-space: nowrap;
@@ -668,6 +778,10 @@ html[data-theme="dark"] .brand-strip img { filter: invert(1); }
   background: var(--bg-soft); border: 1px solid var(--border); border-radius: 999px; padding: 2px 10px;
 }
 .wall-search { flex: 0 1 380px; }
+.wall-head .btn { white-space: nowrap; flex: 0 0 auto; }
+@media (max-width: 860px) {
+  .wall-search { flex: 1 1 100%; }
+}
 .wall-tabs {
   display: flex; gap: 8px; overflow-x: auto; padding-bottom: 10px; margin-bottom: 16px;
   scrollbar-width: none;
@@ -735,6 +849,24 @@ html[data-theme="dark"] .brand-strip img { filter: invert(1); }
 }
 .wall-card .wall-actions button:hover { background: rgba(0, 0, 0, .8); }
 .wall-card .wall-actions button.icon { padding: 0 9px; font-size: 13px; }
+
+/* P4: favorite + collect controls stay clear of the hover action row. */
+.wall-card .wall-fav,
+.wall-card .wall-collect {
+  position: absolute; top: 10px; width: 30px; height: 30px; padding: 0;
+  border: 0; border-radius: 999px; cursor: pointer; z-index: 2;
+  background: rgba(0, 0, 0, .62); color: #fff; font-size: 15px; line-height: 1;
+  backdrop-filter: blur(8px); transition: background var(--t-base), color var(--t-base), transform var(--t-base) var(--ease);
+}
+.wall-card .wall-fav { right: 10px; }
+.wall-card .wall-collect { right: 46px; opacity: .78; font-size: 16px; }
+.wall-card .wall-fav:hover,
+.wall-card .wall-collect:hover { background: rgba(0, 0, 0, .82); transform: scale(1.06); }
+.wall-card .wall-fav.on { color: #ffd166; background: rgba(0, 0, 0, .8); }
+.wall-card:hover .wall-collect,
+.wall-card:focus-within .wall-collect { opacity: 1; }
+.wall-card .wall-actions { top: 46px; }
+
 .wall-marks {
   position: absolute; left: 10px; bottom: 46px; display: flex; gap: 5px; align-items: center;
   padding: 3px 7px; border-radius: 6px; max-width: calc(100% - 20px);
@@ -742,6 +874,32 @@ html[data-theme="dark"] .brand-strip img { filter: invert(1); }
 }
 .wall-marks img { height: 12px; max-width: 36px; object-fit: contain; opacity: .92; }
 .wall-empty { grid-column: 1 / -1; text-align: center; color: var(--text-faint); padding: 70px 0; }
+
+/* P4: collections filter bar + dialogs. */
+.wall-collections {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin: -4px 0 16px;
+}
+.wall-collections select {
+  height: 32px; min-width: 200px; padding: 0 10px;
+  border: 1px solid var(--border); border-radius: 999px;
+  background: var(--bg-elev); color: var(--text); font-size: var(--fs-sm);
+}
+.wall-collections .btn { width: auto; }
+.wall-collections .btn:disabled { opacity: .45; cursor: default; }
+#collectionDialog .settings-panel,
+#collectionPick .settings-panel { width: min(520px, 94vw); }
+#collectionName, #collectionPickName { width: 100%; }
+.pick-list { display: flex; flex-wrap: wrap; gap: 8px; min-height: 32px; margin-bottom: 14px; }
+.pick-chip {
+  height: 30px; padding: 0 12px; border-radius: 999px; cursor: pointer;
+  border: 1px solid var(--border); background: var(--bg-elev); color: var(--text-muted);
+  font-size: var(--fs-sm); transition: border-color var(--t-base), color var(--t-base), background var(--t-base);
+}
+.pick-chip:hover { border-color: var(--border-strong); color: var(--text); }
+.pick-chip.on { background: var(--chip-on); border-color: var(--chip-on); color: var(--chip-on-text); }
+.pick-list .muted { margin: 3px 0; }
+
 
 /* keyboard focus visibility for the card grids */
 .wall-card:focus-visible,

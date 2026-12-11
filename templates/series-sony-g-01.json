@@ -29,8 +29,9 @@
       "id": "series-mark",
       "asset": "@builtin/series/sony-g",
       "size": {
-        "height": 0.06
+        "height": 0.018633
       },
+      "minHeight": 0.018633,
       "anchor": "bottom-right",
       "offset": {
         "x": -0.025,

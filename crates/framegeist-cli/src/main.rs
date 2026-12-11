@@ -3,8 +3,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
+use framegeist_cli::batch::run_batch;
 use framegeist_core::{
-    load_template, probe_exif, render, Error, OutputFormat, RenderOptions, Sampling, Template,
+    load_template, probe_exif, render_with_report, Error, OutputFormat, RenderOptions, Sampling,
+    Template,
 };
 use sha2::{Digest, Sha256};
 
@@ -13,12 +15,17 @@ use sha2::{Digest, Sha256};
 struct Args {
     #[command(subcommand)]
     cmd: Cmd,
-    #[arg(long, global = true, default_value = "templates/assets")]
-    assets_dir: PathBuf,
+    /// Assets directory. Highest layer of the four-layer config resolution
+    /// (CLI > env FRAMEGEIST_ASSETS_DIR > framegeist.json > builtin default
+    /// "templates/assets"); see docs/CONFIG-PRECEDENCE.md.
+    #[arg(long, global = true)]
+    assets_dir: Option<PathBuf>,
     /// Keep GPS coordinates in exported EXIF (PRD B3: off by default).
+    /// Also settable via env FRAMEGEIST_KEEP_GPS or framegeist.json.
     #[arg(long = "keep-gps", global = true)]
     keep_gps: bool,
     /// v0.5.0: use the legacy ab_glyph text renderer (regression/parity).
+    /// Also settable via env FRAMEGEIST_LEGACY_TEXT_RENDERER or framegeist.json.
     #[arg(long = "legacy-text-renderer", global = true)]
     legacy_text_renderer: bool,
 }
@@ -68,6 +75,37 @@ enum Cmd {
         output: PathBuf,
         #[arg(long = "format", default_value = "jpeg")]
         format: String,
+    },
+    /// Batch export across templates × sizes with naming tokens and an
+    /// explicit conflict policy (v1.0.0 web-parity batch naming: tokens
+    /// {name} {tpl} {tplName} {date} {seq} {size} {fmt}; default policy
+    /// `skip` never touches existing outputs and is never silent).
+    BatchExport {
+        dir: PathBuf,
+        /// Comma-separated template ids, or `all` for every template under
+        /// the assets/template directory.
+        #[arg(long = "templates", value_delimiter = ',', required = true)]
+        templates: Vec<String>,
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Comma-separated sizes: orig | 2k | 4k | 6k | <px> (long edge).
+        #[arg(long = "sizes", default_value = "orig")]
+        sizes: String,
+        /// Output name pattern; tokens {name} {tpl} {tplName} {date} {seq}
+        /// {size} {fmt}. The container extension is appended unless the
+        /// pattern already ends in `.{fmt}`.
+        #[arg(long = "naming", default_value = "{name}_{tpl}_{size}")]
+        naming: String,
+        /// Policy when the expanded name exists: skip (default; keeps the
+        /// existing file, reports every skip) | sequence (stem-2.ext, …) |
+        /// overwrite (explicitly replace).
+        #[arg(long = "conflict", default_value = "skip")]
+        conflict: String,
+        #[arg(long = "format", default_value = "jpeg")]
+        format: String,
+        /// Write a CSV manifest (one row per decision) to this path.
+        #[arg(long = "report")]
+        report: Option<PathBuf>,
     },
     /// Render a collage from multiple photos using a grid layout (PRD C5).
     Collage {
@@ -170,6 +208,31 @@ fn resolve_template(spec: &str) -> Result<(Template, String), Error> {
     }
 }
 
+/// Resolve the `--templates` list: `all` expands to every loadable template
+/// under the template directory (sorted by id for stable runs); anything
+/// else goes through the usual id-or-path resolution.
+fn resolve_template_list(specs: &[String]) -> Result<Vec<Template>, Error> {
+    if specs.len() == 1 && specs[0] == "all" {
+        let mut tpls = Vec::new();
+        for entry in walkdir::WalkDir::new(find_template_dir()) {
+            let entry = entry.map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
+            if entry.path().extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let bytes = std::fs::read(entry.path())?;
+            if let Ok(t) = load_template(&bytes) {
+                tpls.push(t);
+            }
+        }
+        tpls.sort_by(|a, b| a.meta.id.cmp(&b.meta.id));
+        return Ok(tpls);
+    }
+    specs
+        .iter()
+        .map(|s| resolve_template(s).map(|(t, _)| t))
+        .collect()
+}
+
 fn parse_format(s: &str) -> Result<OutputFormat, Error> {
     match s {
         "jpeg" | "jpg" => Ok(OutputFormat::Jpeg),
@@ -183,40 +246,8 @@ fn parse_format(s: &str) -> Result<OutputFormat, Error> {
     }
 }
 
-/// Output extension for batch naming. PNG keeps the legacy behaviour of
-/// preserving the source file name (pre-v0.6.0 compat); the new formats get
-/// their real container extension.
-fn format_extension(format: OutputFormat) -> Option<&'static str> {
-    match format {
-        OutputFormat::Jpeg => Some("jpg"),
-        OutputFormat::Avif => Some("avif"),
-        OutputFormat::Webp => Some("webp"),
-        OutputFormat::Png => None,
-    }
-}
-
-fn photo_files(dir: &Path) -> Result<Vec<PathBuf>, Error> {
-    let mut files = Vec::new();
-    for entry in walkdir::WalkDir::new(dir).max_depth(1) {
-        let entry = entry.map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let ext = entry
-            .path()
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase());
-        if matches!(
-            ext.as_deref(),
-            Some("jpg") | Some("jpeg") | Some("png") | Some("webp") | Some("tif") | Some("tiff")
-        ) {
-            files.push(entry.path().to_path_buf());
-        }
-    }
-    files.sort();
-    Ok(files)
-}
+// FG-②: `format_extension` / `photo_files` / the batch loop moved to
+// `batch.rs` (shared by the binary and the integration tests).
 
 fn resolve_layout(spec: &str) -> Result<framegeist_core::Layout, Error> {
     let path = Path::new(spec);
@@ -248,7 +279,24 @@ fn resolve_layout(spec: &str) -> Result<framegeist_core::Layout, Error> {
 }
 
 fn build_opts(args: &Args, format: OutputFormat, preview: bool) -> Result<RenderOptions, Error> {
-    let assets_dir = args.assets_dir.clone();
+    // night8b P2: the three global settings flow through the single four-layer
+    // resolver (CLI > env > framegeist.json > builtin). A flag that was not
+    // passed on the command line is `None` here, so env/file layers still
+    // apply; an absent flag never masks them.
+    let cli_layer = framegeist_core::config::ConfigLayer {
+        assets_dir: args.assets_dir.clone(),
+        keep_gps: args.keep_gps.then_some(true),
+        legacy_text_renderer: args.legacy_text_renderer.then_some(true),
+    };
+    let cfg = framegeist_core::config::Config::load(cli_layer).map_err(|e| {
+        Error::Io(std::io::Error::other(format!(
+            "config resolution failed: {e}"
+        )))
+    })?;
+    for w in &cfg.warnings {
+        eprintln!("config warning: {w}");
+    }
+    let assets_dir = cfg.assets_dir.clone();
     Ok(RenderOptions {
         format,
         sampling: if preview {
@@ -257,15 +305,24 @@ fn build_opts(args: &Args, format: OutputFormat, preview: bool) -> Result<Render
             Sampling::Full
         },
         max_edge: if preview { Some(1600) } else { None },
-        keep_gps: args.keep_gps,
+        keep_gps: cfg.keep_gps,
         assets_dir: Some(assets_dir.clone()),
         model_map: framegeist_core::load_model_map(&assets_dir)?,
-        legacy_text_renderer: args.legacy_text_renderer,
+        legacy_text_renderer: cfg.legacy_text_renderer,
         ..RenderOptions::default()
     })
 }
 
-fn run(args: &Args) -> Result<(), Error> {
+/// Outcome of one CLI invocation; `main` maps it to the process exit code.
+/// FG-②: a batch that finished with any failed photo reports `BatchPartial`
+/// instead of pretending success.
+enum RunOutcome {
+    Done,
+    /// Batch summary already printed by the command; exit non-zero.
+    BatchPartial,
+}
+
+fn run(args: &Args) -> Result<RunOutcome, Error> {
     match &args.cmd {
         Cmd::Render {
             photo,
@@ -311,7 +368,9 @@ fn run(args: &Args) -> Result<(), Error> {
                 over.validate()?;
                 opts.overrides = Some(over);
             }
-            let out = render(&bytes, &tpl, &opts)?;
+            // FG-③: render_with_report returns the write-back metadata report,
+            // so the CLI no longer re-parses the source photo just to print it.
+            let (out, report) = render_with_report(&bytes, &tpl, &opts)?;
             if output.exists() {
                 return Err(Error::Io(std::io::Error::other(format!(
                     "refusing to overwrite existing file: {}",
@@ -322,7 +381,7 @@ fn run(args: &Args) -> Result<(), Error> {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(output, out)?;
-            if let Some(r) = framegeist_core::metadata_report(&bytes, opts.keep_gps)? {
+            if let Some(r) = report {
                 eprintln!(
                     "metadata report: kept {} field(s); GPS {} (keep_gps={}); serials removed: {}",
                     r.kept,
@@ -335,7 +394,7 @@ fn run(args: &Args) -> Result<(), Error> {
                     r.serial_stripped
                 );
             }
-            Ok(())
+            Ok(RunOutcome::Done)
         }
         Cmd::Boxes { photo, template } => {
             let (tpl, _src) = resolve_template(template)?;
@@ -357,7 +416,7 @@ fn run(args: &Args) -> Result<(), Error> {
                 serde_json::to_string_pretty(&out)
                     .map_err(|e| Error::TemplateJson(e.to_string()))?
             );
-            Ok(())
+            Ok(RunOutcome::Done)
         }
         Cmd::Batch {
             dir,
@@ -367,43 +426,110 @@ fn run(args: &Args) -> Result<(), Error> {
         } => {
             let (tpl, _src) = resolve_template(template)?;
             let opts = build_opts(args, parse_format(format)?, false)?;
-            std::fs::create_dir_all(output)?;
-            let mut done = 0usize;
-            let mut gps_stripped = 0usize;
-            let mut serials_stripped = 0usize;
-            for photo in photo_files(dir)? {
-                let name = photo
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .ok_or_else(|| Error::UnsupportedFormat("bad file name".into()))?
-                    .to_string();
-                let mut out_name = name;
-                if let Some(ext) = format_extension(opts.format) {
-                    let stem = out_name
-                        .split_once('.')
-                        .map(|(s, _)| s.to_string())
-                        .unwrap_or(out_name.clone());
-                    out_name = format!("{stem}.{ext}");
-                }
-                let out_path = output.join(&out_name);
-                if out_path.exists() {
-                    eprintln!("skip existing {}", out_path.display());
-                    continue;
-                }
-                let bytes = std::fs::read(photo)?;
-                let out = render(&bytes, &tpl, &opts)?;
-                std::fs::write(&out_path, out)?;
-                if let Some(r) = framegeist_core::metadata_report(&bytes, opts.keep_gps)? {
-                    gps_stripped += r.gps_stripped;
-                    serials_stripped += r.serial_stripped;
-                }
-                done += 1;
+            // FG-②: fonts/shaper cold-start once for the whole batch and a
+            // broken photo no longer aborts the run — see batch::run_batch.
+            let outcome = run_batch(dir, output, &tpl, &opts)?;
+            println!("rendered {} photo(s)", outcome.rendered);
+            if outcome.gps_stripped > 0 || outcome.serials_stripped > 0 {
+                println!(
+                    "metadata report: GPS stripped {} entr(ies), serials stripped {} (keep_gps={})",
+                    outcome.gps_stripped, outcome.serials_stripped, opts.keep_gps
+                );
             }
-            println!("rendered {done} photo(s)");
-            if gps_stripped > 0 || serials_stripped > 0 {
-                println!("metadata report: GPS stripped {gps_stripped} entr(ies), serials stripped {serials_stripped} (keep_gps={})", opts.keep_gps);
+            println!(
+                "batch summary: total={} rendered={} skipped={} failed={}",
+                outcome.total, outcome.rendered, outcome.skipped, outcome.failed
+            );
+            if outcome.failed > 0 {
+                eprintln!("failed {}/{} photo(s):", outcome.failed, outcome.total);
+                for f in &outcome.failures {
+                    eprintln!("  FAILED [{}] {}: {}", f.stage, f.file, f.reason);
+                }
+                return Ok(RunOutcome::BatchPartial);
             }
-            Ok(())
+            Ok(RunOutcome::Done)
+        }
+        Cmd::BatchExport {
+            dir,
+            templates,
+            output,
+            sizes,
+            naming,
+            conflict,
+            format,
+            report,
+        } => {
+            let tpls = resolve_template_list(templates)?;
+            let size_specs = framegeist_cli::batch::parse_sizes(sizes)?;
+            let policy = framegeist_cli::batch::ConflictPolicy::parse(conflict)?;
+            let opts = build_opts(args, parse_format(format)?, false)?;
+            let outcome = framegeist_cli::batch::run_batch_export(
+                dir,
+                output,
+                &tpls,
+                &size_specs,
+                naming,
+                policy,
+                &opts,
+            )?;
+            // One user-visible line per decision row: nothing about the run
+            // is silent (rendered / renamed / skipped / failed all print).
+            for row in &outcome.rows {
+                if row.status == "failed" {
+                    println!(
+                        "[{}] {} {} {} -> {} : {}",
+                        row.status, row.template, row.size, row.photo, row.output, row.reason
+                    );
+                } else {
+                    println!(
+                        "[{}] {} {} {} -> {} ({}x{}, {} B)",
+                        row.status,
+                        row.template,
+                        row.size,
+                        row.photo,
+                        row.output,
+                        row.width,
+                        row.height,
+                        row.bytes
+                    );
+                }
+            }
+            println!(
+                "export summary: total={} rendered={} renamed={} skipped={} failed={} (conflict={}, sizes={})",
+                outcome.rows.len(),
+                outcome.rendered,
+                outcome.renamed,
+                outcome.skipped,
+                outcome.failed,
+                policy.as_str(),
+                size_specs
+                    .iter()
+                    .map(|s| s.label.as_str())
+                    .collect::<Vec<_>>()
+                    .join("+")
+            );
+            if outcome.gps_stripped > 0 || outcome.serials_stripped > 0 {
+                println!(
+                    "metadata report: GPS stripped {} entr(ies), serials stripped {} (keep_gps={})",
+                    outcome.gps_stripped, outcome.serials_stripped, opts.keep_gps
+                );
+            }
+            if let Some(path) = report {
+                framegeist_cli::batch::write_csv_report(path, &outcome)?;
+                println!("report: {}", path.display());
+            }
+            // FG-② exit-code policy: only failed rows make the run exit
+            // non-zero. Skips and renames are not failures — callers audit
+            // them via the summary line and the --report CSV.
+            if outcome.failed > 0 {
+                eprintln!(
+                    "failed {}/{} export row(s)",
+                    outcome.failed,
+                    outcome.rows.len()
+                );
+                return Ok(RunOutcome::BatchPartial);
+            }
+            Ok(RunOutcome::Done)
         }
         Cmd::Collage {
             photos,
@@ -441,7 +567,7 @@ fn run(args: &Args) -> Result<(), Error> {
                     r.kept, r.gps_stripped, r.serial_stripped
                 );
             }
-            Ok(())
+            Ok(RunOutcome::Done)
         }
         Cmd::TemplateExport { template, output } => {
             let (tpl, src) = resolve_template(template)?;
@@ -474,7 +600,7 @@ fn run(args: &Args) -> Result<(), Error> {
             let raw = std::fs::read(&src)?;
             zip.write_all(&raw)?;
             zip.finish().map_err(|e| Error::Encode(e.to_string()))?;
-            Ok(())
+            Ok(RunOutcome::Done)
         }
         Cmd::TemplateImport { file, dir, force } => {
             let f = std::fs::File::open(file)?;
@@ -502,7 +628,7 @@ fn run(args: &Args) -> Result<(), Error> {
             std::fs::create_dir_all(dir)?;
             std::fs::write(&target, &raw)?;
             println!("imported {} -> {}", tpl.meta.id, target.display());
-            Ok(())
+            Ok(RunOutcome::Done)
         }
         Cmd::Probe { photo } => {
             let bytes = std::fs::read(photo)?;
@@ -511,7 +637,7 @@ fn run(args: &Args) -> Result<(), Error> {
                 "{}",
                 serde_json::to_string_pretty(&info).map_err(|e| Error::Exif(e.to_string()))?
             );
-            Ok(())
+            Ok(RunOutcome::Done)
         }
         Cmd::ExifInject {
             target,
@@ -532,7 +658,7 @@ fn run(args: &Args) -> Result<(), Error> {
                 info.lens,
                 info.focal_mm
             );
-            Ok(())
+            Ok(RunOutcome::Done)
         }
         Cmd::PhotoShrink {
             photo,
@@ -555,7 +681,7 @@ fn run(args: &Args) -> Result<(), Error> {
                 quality,
                 info.model
             );
-            Ok(())
+            Ok(RunOutcome::Done)
         }
         Cmd::PhotoStats { photo } => {
             let bytes = std::fs::read(photo)?;
@@ -593,7 +719,7 @@ fn run(args: &Args) -> Result<(), Error> {
                     "saturation": sum_s / n.max(1.0),
                 })
             );
-            Ok(())
+            Ok(RunOutcome::Done)
         }
         Cmd::Templates => {
             for entry in walkdir::WalkDir::new(find_template_dir()) {
@@ -606,13 +732,13 @@ fn run(args: &Args) -> Result<(), Error> {
                     println!("{}\t{}\t{}", t.meta.id, t.meta.category, t.meta.name);
                 }
             }
-            Ok(())
+            Ok(RunOutcome::Done)
         }
         Cmd::Hash { file } => {
             let bytes = std::fs::read(file)?;
             let digest = Sha256::digest(&bytes);
             println!("{}", hex::encode(digest));
-            Ok(())
+            Ok(RunOutcome::Done)
         }
         Cmd::PixelHash { file } => {
             let bytes = std::fs::read(file)?;
@@ -621,7 +747,7 @@ fn run(args: &Args) -> Result<(), Error> {
                 .to_rgba8();
             let digest = Sha256::digest(img.as_raw());
             println!("{}", hex::encode(digest));
-            Ok(())
+            Ok(RunOutcome::Done)
         }
         Cmd::VisualHash { file } => {
             let img = image::load_from_memory(&std::fs::read(file)?)
@@ -662,7 +788,7 @@ fn run(args: &Args) -> Result<(), Error> {
                 img.width(),
                 img.height()
             );
-            Ok(())
+            Ok(RunOutcome::Done)
         }
         Cmd::PixelDiff { a, b } => {
             let ia = image::load_from_memory(&std::fs::read(a)?)
@@ -675,7 +801,7 @@ fn run(args: &Args) -> Result<(), Error> {
                 let (aw, ah) = ia.dimensions();
                 let (bw, bh) = ib.dimensions();
                 println!("mismatched-dimensions {aw}x{ah} vs {bw}x{bh}");
-                return Ok(());
+                return Ok(RunOutcome::Done);
             }
             let total = ia.as_raw().len() / 4;
             let mut diff = 0usize;
@@ -694,7 +820,7 @@ fn run(args: &Args) -> Result<(), Error> {
                 "diff={diff} total={total} ratio={:.6}",
                 diff as f64 / total.max(1) as f64
             );
-            Ok(())
+            Ok(RunOutcome::Done)
         }
     }
 }
@@ -702,7 +828,11 @@ fn run(args: &Args) -> Result<(), Error> {
 fn main() -> ExitCode {
     let args = Args::parse();
     match run(&args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(RunOutcome::Done) => ExitCode::SUCCESS,
+        // FG-② exit-code policy: a batch with ANY failed photo exits
+        // non-zero (the per-file failure list goes to stderr) so callers
+        // cannot mistake a partial run for a clean one.
+        Ok(RunOutcome::BatchPartial) => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE

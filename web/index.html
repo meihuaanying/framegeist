@@ -36,11 +36,20 @@
       <span class="muted" id="wallCount"></span>
       <span class="spacer" style="flex:1"></span>
       <button class="btn small ghost" id="wallImport" style="width:auto;padding:0 14px" data-i18n="wall.import">导入照片</button>
+      <button class="btn small ghost" id="wallCollectionNew" style="width:auto;padding:0 14px" data-i18n="wall.collectionNew" data-i18n-title="wall.collectionNew" data-i18n-aria-label="wall.collectionNew">新建集合</button>
+      <button class="btn small ghost" id="collectionImport" style="width:auto;padding:0 14px" data-i18n="collections.import" data-i18n-title="collections.import" data-i18n-aria-label="collections.import">导入集合</button>
+      <input type="file" id="collectionImportFile" accept=".fgcoll" hidden aria-hidden="true">
       <div class="search-wrap wall-search">
         <input type="search" id="wallSearch" data-i18n-placeholder="search.templates" placeholder="搜索模板…" data-i18n-aria-label="search.templates">
       </div>
     </div>
     <div class="wall-tabs" id="wallCats"></div>
+    <div class="wall-collections hidden" id="collectionBar">
+      <select id="collectionSelect" data-i18n-aria-label="chip.collections"></select>
+      <button class="btn small ghost" id="collectionRename" data-i18n="collections.rename">重命名</button>
+      <button class="btn small ghost" id="collectionDelete" data-i18n="collections.delete">删除</button>
+      <button class="btn small ghost" id="collectionExport" data-i18n="collections.export">导出</button>
+    </div>
     <div class="wall-grid" id="wallGrid"></div>
   </div>
 </section>
@@ -535,6 +544,8 @@
         <button class="icon-btn" id="backToWall" data-i18n-title="editor.back" title="返回模板墙" data-i18n-aria-label="editor.back">←</button>
         <span id="stageLabel" data-i18n="stage.placeholder">拖入一张照片开始</span>
         <span class="spacer"></span>
+        <button class="icon-btn" id="compareBtn" data-i18n-title="stage.compare" data-i18n-aria-label="stage.compare" disabled aria-pressed="false">◑</button>
+        <button class="icon-btn" id="layoutZonesBtn" data-i18n-title="layout.guides" data-i18n-aria-label="layout.guides" disabled aria-pressed="false">▦</button>
         <span class="stage-size muted" id="stageSize"></span>
         <button class="icon-btn" id="zoomOut" data-i18n-title="stage.zoomOut" data-i18n-aria-label="stage.zoomOut">−</button>
         <span class="zoom-label" id="zoomLabel">100%</span>
@@ -553,6 +564,8 @@
       </div>
       <div class="viewport" id="viewport">
         <div class="canvas-wrap" id="canvasWrap"></div>
+        <div class="compare-overlay hidden" id="compareOverlay" aria-hidden="true"><img id="compareImg" alt="" decoding="async"></div>
+        <div class="drop-preview hidden" id="dropPreview" aria-hidden="true"></div>
         <div class="skeleton" id="skeleton"><div class="bar"></div></div>
         <span class="placeholder" id="stagePlaceholder" data-i18n="stage.placeholder">拖入一张照片开始</span>
       </div>
@@ -632,6 +645,50 @@
         </div>
       </section>
       <section>
+        <h3 data-i18n="settings.brandKits"></h3>
+        <label class="row"><span data-i18n="brandKit.active"></span>
+          <select id="brandKitActive" style="width:auto"></select>
+        </label>
+        <div class="brand-kit-list" id="brandKitList"></div>
+        <div class="brand-kit-editor hidden" id="brandKitEditor">
+          <div class="field">
+            <label for="brandKitName"><span data-i18n="brandKit.name"></span></label>
+            <input id="brandKitName" type="text" maxlength="40" data-i18n-placeholder="brandKit.namePlaceholder">
+          </div>
+          <div class="brand-kit-row">
+            <button class="btn small ghost" id="brandKitLogoBtn" type="button" data-i18n="brandKit.logo"></button>
+            <span class="muted" id="brandKitLogoName"></span>
+            <button class="btn small ghost" id="brandKitLogoClear" type="button" data-i18n="brandKit.logoClear"></button>
+            <input type="file" id="brandKitLogoFile" accept="image/*" hidden aria-hidden="true">
+          </div>
+          <label class="row"><input type="checkbox" id="brandKitWmOn"><span data-i18n="brandKit.watermark"></span></label>
+          <div class="field">
+            <label for="brandKitWmText"><span data-i18n="brandKit.watermarkText"></span></label>
+            <input id="brandKitWmText" type="text" maxlength="80" data-i18n-placeholder="brandKit.watermarkHint">
+          </div>
+          <label class="row"><span data-i18n="brandKit.watermarkPos"></span>
+            <select id="brandKitWmPos" style="width:auto">
+              <option value="bottom-right" data-i18n="brandKit.pos.bottomRight"></option>
+              <option value="bottom-left" data-i18n="brandKit.pos.bottomLeft"></option>
+              <option value="bottom-center" data-i18n="brandKit.pos.bottomCenter"></option>
+              <option value="top-right" data-i18n="brandKit.pos.topRight"></option>
+              <option value="top-left" data-i18n="brandKit.pos.topLeft"></option>
+              <option value="top-center" data-i18n="brandKit.pos.topCenter"></option>
+            </select>
+          </label>
+          <label class="row"><input type="checkbox" id="brandKitColorOn"><span data-i18n="brandKit.watermarkColor"></span>
+            <input type="color" id="brandKitColor" value="#FFFFFF"></label>
+          <label class="row"><span data-i18n="brandKit.font"></span>
+            <select id="brandKitFont" style="width:auto"></select></label>
+          <label class="row"><span data-i18n="brandKit.preset"></span>
+            <select id="brandKitPreset" style="width:auto"></select></label>
+          <div class="btn-row" style="margin-top:8px">
+            <button class="btn small ghost" id="brandKitDelete" type="button" data-i18n="brandKit.delete"></button>
+          </div>
+        </div>
+        <button class="btn small ghost" id="brandKitNew" type="button" data-i18n="brandKit.new" style="margin-top:8px"></button>
+      </section>
+      <section>
         <h3 data-i18n="settings.defaults"></h3>
         <label class="row"><span data-i18n="settings.defaultFont"></span>
           <select id="setDefaultFont" style="width:auto"></select>
@@ -680,6 +737,51 @@
           <a class="btn small ghost" href="https://github.com/meihuaanying/framegeist" target="_blank" rel="noreferrer" data-i18n="settings.repo"></a>
         </div>
       </section>
+    </div>
+  </div>
+</div>
+
+<div class="settings hidden" id="collectionDialog" role="dialog" aria-modal="true" aria-labelledby="collectionDialogTitle">
+  <div class="lb-backdrop" id="collectionDialogBackdrop"></div>
+  <div class="settings-panel">
+    <div class="lb-head">
+      <b id="collectionDialogTitle" data-i18n="collections.newTitle">新建集合</b>
+      <span class="spacer" style="flex:1"></span>
+      <button class="icon-btn" id="collectionDialogClose" data-i18n-title="collections.close" data-i18n-aria-label="collections.close">✕</button>
+    </div>
+    <div class="settings-body">
+      <p class="muted" id="collectionDialogHint" style="margin:0 0 12px"></p>
+      <label class="field" id="collectionNameField">
+        <span data-i18n="collections.name">集合名称</span>
+        <input id="collectionName" maxlength="60" data-i18n-placeholder="collections.namePlaceholder" placeholder="例如：婚礼精选">
+      </label>
+      <div class="btn-row" style="margin-top:14px">
+        <button class="btn small ghost" id="collectionCancel" data-i18n="collections.cancel">取消</button>
+        <button class="btn small primary" id="collectionSave" data-i18n="collections.save">保存</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="settings hidden" id="collectionPick" role="dialog" aria-modal="true" aria-labelledby="collectionPickTitle">
+  <div class="lb-backdrop" id="collectionPickBackdrop"></div>
+  <div class="settings-panel">
+    <div class="lb-head">
+      <b id="collectionPickTitle" data-i18n="collections.pickTitle">加入集合</b>
+      <span class="spacer" style="flex:1"></span>
+      <button class="icon-btn" id="collectionPickClose" data-i18n-title="collections.close" data-i18n-aria-label="collections.close">✕</button>
+    </div>
+    <div class="settings-body">
+      <p class="muted" id="collectionPickHint" data-i18n="collections.pickHint" style="margin:0 0 10px"></p>
+      <div class="pick-list" id="collectionPickList"></div>
+      <label class="field">
+        <span data-i18n="collections.newTitle">新建集合</span>
+        <input id="collectionPickName" maxlength="60" data-i18n-placeholder="collections.namePlaceholder" placeholder="例如：婚礼精选">
+      </label>
+      <div class="btn-row" style="margin-top:12px">
+        <button class="btn small primary" id="collectionPickCreate" data-i18n="collections.pickCreate">新建并加入</button>
+        <button class="btn small ghost" id="collectionPickDone" data-i18n="collections.close">关闭</button>
+      </div>
     </div>
   </div>
 </div>

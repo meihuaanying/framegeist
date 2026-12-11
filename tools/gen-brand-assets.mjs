@@ -24,6 +24,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
+import { inflateSync, deflateSync } from "node:zlib";
 import { Resvg } from "@resvg/resvg-js";
 
 const ONLY = (() => {
@@ -123,7 +124,11 @@ const SERIES = [
   { slug: "sony-gm", text: "GM", font: "Geist-700.ttf", weight: 700, spacing: 2 },
   { slug: "sony-g", text: "G", font: "Geist-600.ttf", weight: 600, spacing: 0 },
   { slug: "canon-l", text: "L", font: "InstrumentSerif-400.ttf", weight: 400, spacing: 0 },
-  { slug: "nikon-s", text: "S", font: "Geist-700.ttf", weight: 700, spacing: 0 },
+  // v1.6.0: nikon-s keeps the OFFICIAL S-Line artwork (brand-official-inbox/nikon-s.svg,
+  // rendered to 512x512 by import-brand-inbox.mjs); it is cropped to its ink box here
+  // instead of being re-drawn as the generic "S" wordmark. Enumerated for template
+  // references and the library manifest only — renderOfficialSeries owns the pixels.
+  { slug: "nikon-s", text: "S", font: "Geist-700.ttf", weight: 700, spacing: 0, officialSeries: true },
   { slug: "sigma-art", text: "ART", font: "Geist-700.ttf", weight: 700, spacing: 6 },
   { slug: "sigma-dgdn", text: "DG DN", font: "Geist-500.ttf", weight: 500, spacing: 4 },
   { slug: "sigma-apo", text: "APO", font: "Geist-600.ttf", weight: 600, spacing: 8 },
@@ -191,12 +196,184 @@ function writeVariants(entry, render, label) {
   return ok;
 }
 
+// ------------------------------------------------------- official series art
+// nikon-s is genuine brand artwork, not a typographic placeholder: the yellow
+// S-Line mark comes from brand-official-inbox/nikon-s.svg and is rasterised by
+// tools/import-brand-inbox.mjs into a SQUARE 512px canvas (the square-canvas bug
+// this work removes). The importer is intentionally left untouched, so the four
+// imported faces are cropped here, losslessly, to their common alpha >= 128 ink
+// box: canvas == ink, no recolour, no upscale. Main files stay 1:1 pixel crops
+// (≈512x111); thumbs are rendered from the same box at height THUMB.
+function pngDecode(buf) {
+  if (buf.readUInt32BE(0) !== 0x89504e47) throw new Error("not a PNG");
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idat = [];
+  while (pos + 8 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString("ascii", pos + 4, pos + 8);
+    const data = buf.subarray(pos + 8, pos + 8 + len);
+    if (type === "IHDR") {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+    } else if (type === "IDAT") idat.push(data);
+    else if (type === "IEND") break;
+    pos += 12 + len;
+  }
+  if (bitDepth !== 8) throw new Error(`unsupported bit depth ${bitDepth}`);
+  const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : 0;
+  if (!channels) throw new Error(`unsupported color type ${colorType}`);
+  const raw = inflateSync(Buffer.concat(idat));
+  const stride = width * channels;
+  const out = Buffer.alloc(width * height * channels);
+  let prev = Buffer.alloc(stride);
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const line = raw.subarray(y * (stride + 1) + 1, (y + 1) * (stride + 1));
+    const cur = Buffer.alloc(stride);
+    for (let x = 0; x < stride; x++) {
+      const a = x >= channels ? cur[x - channels] : 0;
+      const b = prev[x];
+      const c = x >= channels ? prev[x - channels] : 0;
+      let v = line[x];
+      if (filter === 1) v += a;
+      else if (filter === 2) v += b;
+      else if (filter === 3) v += (a + b) >> 1;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+      }
+      cur[x] = v & 0xff;
+    }
+    cur.copy(out, y * stride);
+    prev = cur;
+  }
+  return { width, height, channels, data: out };
+}
+
+const CRC_TABLE = (() => {
+  const t = new Int32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c;
+  }
+  return t;
+})();
+function crc32(buf) {
+  let c = -1;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ -1) >>> 0;
+}
+function pngChunk(type, data) {
+  const head = Buffer.alloc(8);
+  head.writeUInt32BE(data.length, 0);
+  head.write(type, 4, "ascii");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([head.subarray(4), data])), 0);
+  return Buffer.concat([head, data, crc]);
+}
+function pngEncodeRgba(width, height, data) {
+  const stride = width * 4;
+  const raw = Buffer.alloc((stride + 1) * height);
+  for (let y = 0; y < height; y++) data.copy(raw, y * (stride + 1) + 1, y * stride, (y + 1) * stride);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", deflateSync(raw, { level: 9 })),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+function pngInkBox(png, threshold) {
+  const { width, height, channels, data } = png;
+  let x0 = width, y0 = height, x1 = -1, y1 = -1;
+  for (let i = 0; i < width * height; i++) {
+    if ((channels === 4 ? data[i * channels + 3] : 255) < threshold) continue;
+    const x = i % width;
+    const y = (i / width) | 0;
+    if (x < x0) x0 = x;
+    if (y < y0) y0 = y;
+    if (x > x1) x1 = x;
+    if (y > y1) y1 = y;
+  }
+  return x1 < 0 ? null : { x0, y0, x1, y1, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+}
+function pngCrop(png, box) {
+  const out = Buffer.alloc(box.w * box.h * 4);
+  for (let y = 0; y < box.h; y++) {
+    for (let x = 0; x < box.w; x++) {
+      const si = ((box.y0 + y) * png.width + (box.x0 + x)) * png.channels;
+      const di = (y * box.w + x) * 4;
+      out[di] = png.data[si];
+      out[di + 1] = png.data[si + 1];
+      out[di + 2] = png.data[si + 2];
+      out[di + 3] = png.channels === 4 ? png.data[si + 3] : 255;
+    }
+  }
+  return pngEncodeRgba(box.w, box.h, out);
+}
+
+function renderOfficialSeries(entry) {
+  const variants = ["", "-light", "-mono", "-accent"];
+  const files = variants.map((v) => join(DIRS.series[0], `${entry.slug}${v}.png`));
+  const missing = files.filter((p) => !existsSync(p));
+  if (missing.length) {
+    console.log(`${entry.slug}: official faces missing (${missing.map((p) => p.split(/[\\/]/).pop()).join(", ")})`);
+    return false;
+  }
+  const decoded = files.map((p) => pngDecode(readFileSync(p)));
+  const boxes = decoded.map((png) => pngInkBox(png, 128));
+  if (boxes.some((b) => !b)) return false;
+  // Common ink box = intersection of the four faces. They share one geometry
+  // today; the intersection keeps the crop identical even if a faint fringe
+  // differs between recolours.
+  const x0 = Math.max(...boxes.map((b) => b.x0));
+  const y0 = Math.max(...boxes.map((b) => b.y0));
+  const x1 = Math.min(...boxes.map((b) => b.x1));
+  const y1 = Math.min(...boxes.map((b) => b.y1));
+  const box = { x0, y0, x1, y1, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+  const thumbW = Math.max(1, Math.round((box.w * THUMB) / box.h));
+  let ok = false;
+  for (let i = 0; i < variants.length; i++) {
+    const main = pngCrop(decoded[i], box);
+    const b64 = readFileSync(files[i]).toString("base64");
+    const svg =
+      `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="${x0} ${y0} ${box.w} ${box.h}" width="${thumbW}" height="${THUMB}">` +
+      `<image x="0" y="0" width="${decoded[i].width}" height="${decoded[i].height}" xlink:href="data:image/png;base64,${b64}"/></svg>`;
+    const thumb = new Resvg(svg, { fitTo: { mode: "height", value: THUMB } }).render().asPng();
+    for (const dir of DIRS.series) {
+      writeFileSync(join(dir, `${entry.slug}${variants[i]}.png`), main);
+      writeFileSync(join(dir, `thumbs/${entry.slug}${variants[i]}.png`), thumb);
+    }
+    ok = true;
+  }
+  console.log(`official-series ${entry.slug}: canvas ${box.w}x${box.h} from ${decoded[0].width}x${decoded[0].height}, ${variants.length} faces + thumbs`);
+  return ok;
+}
+
 function renderWordmark(entry) {
   const fontPath = join(FONT_DIR, entry.font);
   if (!existsSync(fontPath)) {
     console.log(`${entry.slug}: font ${entry.font} missing, skip`);
     return false;
   }
+  if (entry.kind === "series" && entry.officialSeries && existsSync(join(DIRS.series[0], `${entry.slug}.png`))) {
+    return renderOfficialSeries(entry);
+  }
+  if (entry.kind === "series" || entry.kind === "game") return renderTightWordmark(entry);
   const svgFor = wordmarkSvg(entry);
   return writeVariants(entry, (color, size) => {
     const resvg = new Resvg(svgFor(color), {
@@ -252,7 +429,7 @@ function wordmarkSvgRaw(entry, width, fontSize, color, dx, dy) {
   );
 }
 
-function wordmarkSvg(entry) {
+function wordmarkGeometry(entry) {
   const H = SIZE;
   const ratio = entry.size ?? 0.42;
   const cjk = /[\u4e00-\u9fff]/.test(entry.text);
@@ -260,7 +437,94 @@ function wordmarkSvg(entry) {
   const perChar = cjk ? 1.05 : 0.62;
   const width = Math.round(entry.text.length * fontSize * perChar + entry.spacing * entry.text.length + 40);
   const { dx, dy } = inkOffset(entry, width, fontSize);
+  return { width, fontSize, dx, dy };
+}
+
+function wordmarkSvg(entry) {
+  const { width, fontSize, dx, dy } = wordmarkGeometry(entry);
   return (color) => wordmarkSvgRaw(entry, width, fontSize, color, dx, dy);
+}
+
+// ------------------------------------------------------------------ tight box
+// v1.5.0 badge contract: the engine draws a badge at `size.height × photo_h` using
+// the PNG's canvas height, but series/game wordmarks shipped as a 512-high canvas
+// whose ink only covered 22-59% of it. A nominal `size.height: 0.06` therefore drew
+// visible ink of just 0.013-0.035 of the photo. These faces are now rendered with
+// the viewBox cropped to the ink box — canvas == ink (pad <= 1px), so the template's
+// size.height *is* the drawn ink height. Cropping happens in the SVG viewBox, so
+// resvg re-renders the glyph at the target size instead of downsampling a
+// pre-cropped PNG (no antialiasing loss). The name/size/variant matrix is unchanged:
+// the longest side of a tight face is still SIZE (512) / THUMB (96).
+function inkBoxOf(render, threshold) {
+  const px = Uint8Array.from(render.pixels);
+  const { width, height } = render;
+  let x0 = width, y0 = height, x1 = -1, y1 = -1;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (px[(y * width + x) * 4 + 3] < threshold) continue;
+      if (x < x0) x0 = x;
+      if (x > x1) x1 = x;
+      if (y < y0) y0 = y;
+      if (y > y1) y1 = y;
+    }
+  }
+  return x1 < 0 ? null : { x0, y0, x1, y1, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+}
+
+function renderSvg(svg, size, fontPath) {
+  const resvg = new Resvg(svg, {
+    ...(size ? { fitTo: { mode: "height", value: size } } : {}),
+    font: { fontFiles: [fontPath], loadSystemFonts: false, defaultFontFamily: "Wordmark" },
+  });
+  return resvg.render();
+}
+
+function wordmarkSvgCropped(entry, width, fontSize, color, dx, dy, box) {
+  const [x, y, w, h] = box;
+  return (
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${x.toFixed(3)} ${y.toFixed(3)} ${w.toFixed(3)} ${h.toFixed(3)}" width="${w.toFixed(3)}" height="${h.toFixed(3)}">` +
+    `<text x="${(width / 2 + dx).toFixed(2)}" y="${(SIZE / 2 + dy).toFixed(2)}" fill="${color}" font-family="Wordmark" font-size="${fontSize}" ` +
+    `font-weight="${entry.weight}" letter-spacing="${entry.spacing}" text-anchor="middle" dominant-baseline="central">${entry.text}</text></svg>`
+  );
+}
+
+// The box is derived once per face: (1) the ink box of the centred 1:1 render gives
+// the starting crop; (2) the crop is re-rendered at SIZE and its ink box measured
+// with the gate's alpha >= 128 rule — any residual padding larger than one pixel is
+// cancelled by insetting the viewBox and re-rendering (≤ 3 passes, deterministic).
+const tightBoxCache = new Map();
+function tightBox(entry, width, fontSize, dx, dy) {
+  const key = `${entry.slug}:${fontSize}:${width}`;
+  const hit = tightBoxCache.get(key);
+  if (hit) return hit;
+  const fontPath = join(FONT_DIR, entry.font);
+  const natural = inkBoxOf(renderSvg(wordmarkSvgRaw(entry, width, fontSize, "#000000", dx, dy), 0, fontPath), 9);
+  if (!natural) return null;
+  let box = [natural.x0, natural.y0, natural.w, natural.h];
+  for (let pass = 0; pass < 4; pass++) {
+    const render = renderSvg(wordmarkSvgCropped(entry, width, fontSize, "#000000", dx, dy, box), SIZE, fontPath);
+    const ink = inkBoxOf(render, 128);
+    if (!ink) break;
+    const pads = [ink.x0, render.width - 1 - ink.x1, ink.y0, render.height - 1 - ink.y1];
+    if (pads.every((p) => p <= 1)) break;
+    const scale = SIZE / box[3];
+    const inset = (p) => (p > 1 ? (p - 0.4) / scale : 0);
+    const [left, right, top, bottom] = pads.map(inset);
+    if (left + right <= 0 && top + bottom <= 0) break;
+    box = [box[0] + left, box[1] + top, box[2] - left - right, box[3] - top - bottom];
+  }
+  tightBoxCache.set(key, box);
+  return box;
+}
+
+function renderTightWordmark(entry) {
+  const fontPath = join(FONT_DIR, entry.font);
+  const { width, fontSize, dx, dy } = wordmarkGeometry(entry);
+  const box = tightBox(entry, width, fontSize, dx, dy);
+  if (!box) return false;
+  return writeVariants(entry, (color, size) =>
+    renderSvg(wordmarkSvgCropped(entry, width, fontSize, color, dx, dy, box), size, fontPath).asPng(),
+  );
 }
 
 // ------------------------------------------------- isolated single-asset render
@@ -285,7 +549,10 @@ if (RENDER_ONE) {
     const table =
       kind === "lockup" ? LOCKUPS : kind === "series" ? SERIES : kind === "game" ? GAMES : WORDMARKS;
     const entry = table.find((e) => e.slug === slug);
-    if (entry) ok = renderWordmark({ ...entry, kind });
+    if (entry) {
+      ok = renderWordmark({ ...entry, kind });
+      if (kind === "series" || kind === "game") mode = "tight";
+    }
   }
   console.log(`RENDER_OK ${kind} ${slug} ${mode} ${ok ? 1 : 0}`);
   process.exit(0);

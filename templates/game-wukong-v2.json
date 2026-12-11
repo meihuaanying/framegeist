@@ -29,8 +29,9 @@
       "id": "game-mark",
       "asset": "@builtin/game/wukong",
       "size": {
-        "height": 0.06
+        "height": 0.020977
       },
+      "minHeight": 0.020977,
       "anchor": "bottom-right",
       "offset": {
         "x": -0.025,

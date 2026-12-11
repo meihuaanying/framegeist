@@ -69,7 +69,8 @@ target\release\framegeist-desktop.exe   # 内嵌 web/ 前端的 Tauri 2 外壳
 
 - 前端资产在编译期嵌入（tauri.conf.json `frontendDist: ../../web`），页面内全部用相对路径
 - 图标：`crates/framegeist-desktop/icons/icon.ico`
-- NSIS 安装包需 `cargo tauri build`（tauri-cli，H1 待做）
+- NSIS 安装包：`cargo tauri build --bundles nsis`（tauri-cli 2.11.4）。v1.5.0 已实战发布（2026-10-10），2026-11-21 夜班9 在工作区重建并核验通过；产物 `target/release/bundle/nsis/FrameGeist_1.5.0_x64-setup.exe`，渲染后的安装脚本在 `target/release/nsis/x64/installer.nsi`（currentUser 模式，默认路径 `%LOCALAPPDATA%\FrameGeist`，注册表仅 HKCU，卸载器含可选的「删除应用数据」）
+- **沙箱会话构建坑（2026-11-21）**：tauri-cli 构建期会 `Command::new("rustc")` 跑 `-vV` 并对输出找 `host:` 行后 `.unwrap()`（tauri-cli 2.11.4 `src/interface/rust.rs:1166`）。本机 `~/.cargo/bin/rustc.exe` 是 rustup 代理，在沙箱会话里被进程 spawn 且新建管道时 stdout 为空 → `unwrap` panic。前置 PATH 无效（CreateProcess 先搜进程自身目录 `~/.cargo/bin`），规避法：把 `cargo-tauri.exe` 复制到无 rustc 的干净目录后直跑，例如 `D:\Zcode\p1fg-tmp\bin\cargo-tauri.exe tauri build --bundles nsis`，并把 `~/.rustup/toolchains/stable-x86_64-pc-windows-msvc/bin` 前置 PATH。普通终端（非沙箱）不受影响
 
 ## v0.3.0 资产与门禁工具
 

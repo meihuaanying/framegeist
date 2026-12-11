@@ -32,8 +32,9 @@
       "id": "game-mark",
       "asset": "@builtin/game/zzz",
       "size": {
-        "height": 0.06
+        "height": 0.018867
       },
+      "minHeight": 0.018867,
       "anchor": "top-left",
       "offset": {
         "x": 0.03,

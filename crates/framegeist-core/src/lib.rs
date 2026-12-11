@@ -8,6 +8,7 @@ pub mod brand;
 pub mod calendar;
 pub mod collage;
 pub mod color;
+pub mod config;
 pub mod encode;
 pub mod exif;
 pub mod exif_surgery;
@@ -23,6 +24,7 @@ pub mod text_art;
 pub mod text_fit;
 pub mod text_shape;
 
+pub use config::{Config, ConfigLayer};
 pub use encode::{encode_jpeg_quality100, encode_png, splice_exif_app1, splice_png_exif};
 pub use exif::{
     cleaned_exif_tiff, metadata_report, passthrough_exif_tiff, probe_exif, raw_exif_block,
@@ -40,6 +42,9 @@ pub use template::{
     eval_asset_path, is_asset_path, load_template, load_template_from_str, Category, License,
     Template, TemplateOverrides,
 };
+// FG-② test/observability hooks: cold-start counters for the font pipeline.
+pub use text::{font_build_count, reset_font_build_count};
+pub use text_shape::{reset_shaper_build_count, shaper_build_count};
 
 pub fn render_collage(photos: &[&[u8]], layout: &Layout, opts: &RenderOptions) -> Result<Vec<u8>> {
     collage::render_collage(photos, layout, opts)

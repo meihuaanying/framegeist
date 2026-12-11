@@ -28,7 +28,9 @@ export class Engine {
      * snapping guides). Photo bytes may be empty when `rgba` is provided.
      * v0.9.4: `max_edge` must match the frame the editor is displaying
      * (preview cap or export max edge) so boxes land on the rendered pixels.
-     * Returns `{"frame":[w,h],"boxes":[...]}`.
+     * Returns `{"frame":[w,h],"boxes":[...],"zones":[...]}`; zones are
+     * read-only photo/whitespace rectangles in frame pixels (the renderer
+     * never consumes them).
      */
     layer_boxes(photo: Uint8Array, template_json: string, overrides_json: string, max_edge: number): string;
     /**
